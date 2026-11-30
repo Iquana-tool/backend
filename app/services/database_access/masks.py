@@ -228,6 +228,25 @@ def check_parent_containment(
     return not changed
 
 
+def _siblings_near(contour: Contour, siblings: list[Contour],
+                   shape: tuple[int, int]) -> list[Contour]:
+    """The siblings whose outline, drawn at ``shape``, can share a pixel with the contour's.
+
+    Bounding boxes, widened by a few pixels for rounding, decide it. The rest cannot
+    change how the contour is fitted, so leaving them out of the sibling mask gives the
+    same result for less drawing. A sibling without coordinates is kept, as before.
+    """
+    margin_x, margin_y = 3 / shape[1], 3 / shape[0]
+    x_min, x_max = min(contour.x) - margin_x, max(contour.x) + margin_x
+    y_min, y_max = min(contour.y) - margin_y, max(contour.y) + margin_y
+    return [
+        sibling for sibling in siblings
+        if not sibling.x or not sibling.y
+        or not (max(sibling.x) < x_min or min(sibling.x) > x_max
+                or max(sibling.y) < y_min or min(sibling.y) > y_max)
+    ]
+
+
 def add_contour_to_hierarchy(
         hierarchy: ContourHierarchy,
         contour: Contour,
@@ -273,18 +292,17 @@ def add_contour_to_hierarchy(
             and c.label_id not in descendant_label_ids
             and c.label_id not in ancestor_label_ids
         ]
-        if competing_siblings:
-            level_mask = logical_or_contours(competing_siblings, resolution_shape)
-            allowed_level = np.logical_not(level_mask)
-        else:
-            allowed_level = np.ones(resolution_shape, dtype=bool)
     else:
         competing_siblings = [c for c in same_level_contours if c.id != contour.id]
-        if competing_siblings:
-            level_mask = logical_or_contours(competing_siblings, resolution_shape)
-            allowed_level = np.logical_not(level_mask)
-        else:
-            allowed_level = np.ones(resolution_shape, dtype=bool)
+    # Only siblings that can touch the contour's pixels can take any from it, so only
+    # those are rasterized: with hundreds of objects on a level, drawing every one of
+    # them for every add was most of the time an add took.
+    nearby_siblings = _siblings_near(contour, competing_siblings, resolution_shape)
+    if nearby_siblings:
+        level_mask = logical_or_contours(nearby_siblings, resolution_shape)
+        allowed_level = np.logical_not(level_mask)
+    else:
+        allowed_level = np.ones(resolution_shape, dtype=bool)
 
     if contour.parent_id is None and not competing_siblings:
         fitted_contour = contour
@@ -655,36 +673,11 @@ async def get_size_of_mask(
     }
 
 
-async def add_contour_to_mask(
-        mask_id: int,
-        contour_to_add: Contour,
-        db: Session,
-        check_hierarchy: bool = True,
-        author_username: str | None = None,
-        reparented_contour_ids: list[int] | None = None,
-        reparented_info: list[dict] | None = None,
-        use_hierarchy: bool = True,
-):
-    """
-    Add a contour to an existing mask and fit it into the hierarchy.
-    :param mask_id: ID of the mask the contour should be added to.
-    :param contour_to_add: Contour to be added to the mask.
-    :param check_hierarchy: Whether to fit the contour into the existing hierarchy. This is true by default and should
-        only be set to False, if the contour was already fitted. Otherwise, might lead to inconsistencies. When False,
-        skips creating the hierarchy.
-    :param db: Database session
-    :param use_hierarchy: False saves independent geometry at root and prevents later adoption.
-    :param author_username: The human whose session created this contour. Comes from
-        the authenticated caller, never from the request payload, because separation
-        of duties on review keys off it.
-    :param reparented_contour_ids: Optional list to collect IDs of existing descendant
-        contours adopted under the newly created parent contour.
-    :param reparented_info: Optional list to collect dictionaries of adopted descendant
-        info (``{"contour_id": int, "before_parent_id": int | None}``).
-    """
-    if not contour_to_add.x or not contour_to_add.y or len(contour_to_add.x) < 3 or len(contour_to_add.y) < 3 or len(contour_to_add.x) != len(contour_to_add.y):
-        return None
+NOT_LOADED = object()  # add_contour_to_mask's default: it loads the taxonomy itself
 
+
+async def load_label_hierarchy_of_mask(mask_id: int, db: Session):
+    """The taxonomy of the dataset a mask belongs to, or None when it has no labels."""
     dataset_id = (db.query(Images.dataset_id)
                   .join(Masks, Masks.image_id == Images.id)
                   .filter(Masks.id == mask_id)
@@ -706,14 +699,59 @@ async def add_contour_to_mask(
         else:
             logger.info("Dataset %s has no labels configured in database", dataset_id)
             label_hierarchy = None
+    return label_hierarchy
+
+
+async def add_contour_to_mask(
+        mask_id: int,
+        contour_to_add: Contour,
+        db: Session,
+        check_hierarchy: bool = True,
+        author_username: str | None = None,
+        reparented_contour_ids: list[int] | None = None,
+        reparented_info: list[dict] | None = None,
+        use_hierarchy: bool = True,
+        hierarchy: ContourHierarchy | None = None,
+        label_hierarchy=NOT_LOADED,
+):
+    """
+    Add a contour to an existing mask and fit it into the hierarchy.
+    :param mask_id: ID of the mask the contour should be added to.
+    :param contour_to_add: Contour to be added to the mask.
+    :param check_hierarchy: Whether to fit the contour into the existing hierarchy. This is true by default and should
+        only be set to False, if the contour was already fitted. Otherwise, might lead to inconsistencies. When False,
+        skips creating the hierarchy.
+    :param db: Database session
+    :param use_hierarchy: False saves independent geometry at root and prevents later adoption.
+    :param author_username: The human whose session created this contour. Comes from
+        the authenticated caller, never from the request payload, because separation
+        of duties on review keys off it.
+    :param reparented_contour_ids: Optional list to collect IDs of existing descendant
+        contours adopted under the newly created parent contour.
+    :param reparented_info: Optional list to collect dictionaries of adopted descendant
+        info (``{"contour_id": int, "before_parent_id": int | None}``).
+    :param hierarchy: The mask's hierarchy, to fit into instead of rebuilding it from the
+        database. It is kept current - the new contour, its children and any adopted
+        children are indexed in it - so a batch of adds can pass the same one each time.
+        Rebuilding it for every add is what made adding hundreds of objects slow.
+    :param label_hierarchy: The dataset's taxonomy, when the caller has already loaded it
+        (see :func:`load_label_hierarchy_of_mask`).
+    """
+    if not contour_to_add.x or not contour_to_add.y or len(contour_to_add.x) < 3 or len(contour_to_add.y) < 3 or len(contour_to_add.x) != len(contour_to_add.y):
+        return None
+
+    if label_hierarchy is NOT_LOADED:
+        label_hierarchy = await load_label_hierarchy_of_mask(mask_id, db)
 
     if not use_hierarchy:
         if contour_to_add.children:
             raise ValueError("Independent objects must be saved individually.")
         contour_to_add.parent_id = None
 
+    keep_hierarchy_current = hierarchy is not None
     if check_hierarchy and use_hierarchy:
-        hierarchy = await get_contour_hierarchy_of_mask(mask_id, db)
+        if hierarchy is None:
+            hierarchy = await get_contour_hierarchy_of_mask(mask_id, db)
         contour_to_add = add_contour_to_hierarchy(hierarchy, contour_to_add, label_hierarchy=label_hierarchy)
         if contour_to_add is None:
             return None
@@ -728,6 +766,8 @@ async def add_contour_to_mask(
     # Must copy IDs before adoption runs, so older adopted children are not mixed into the child list!
     _copy_saved_ids(db, contour_to_add, entry.id)
     entry.hierarchy_enabled = use_hierarchy
+    if keep_hierarchy_current and hierarchy is not None:
+        _index_saved_tree(hierarchy, contour_to_add)
 
     # Adopt eligible descendant annotations atomically in the same transaction
     adopted_ids: list[int] = []
@@ -757,6 +797,20 @@ async def add_contour_to_mask(
         reparented_info.extend(adopted_info)
 
     return contour_to_add
+
+
+def _index_saved_tree(hierarchy: ContourHierarchy, contour_schema: Contour):
+    """Index a just-saved contour tree under its new ids.
+
+    ``add_contour_to_hierarchy`` already placed the root (it had no id yet); this makes
+    it, and the children saved with it, findable by id - and the children by label -
+    so the next add in a batch sees them as a freshly rebuilt hierarchy would.
+    """
+    hierarchy.id_to_contour[contour_schema.id] = contour_schema
+    for child in contour_schema.children or []:
+        child.parent_id = contour_schema.id
+        hierarchy.label_id_to_contours.setdefault(child.label_id, []).append(child)
+        _index_saved_tree(hierarchy, child)
 
 
 def _copy_saved_ids(db: Session, contour_schema: Contour, contour_id: int):
