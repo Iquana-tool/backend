@@ -615,3 +615,30 @@ def test_one_bad_object_does_not_cost_the_others(monkeypatch, session, world):
     assert "error" in results[1]
     assert {results[0]["contour_id"], results[2]["contour_id"]} == _ids(session, mask)
     assert reply.data["failed_count"] == 1
+
+
+def test_an_object_whose_undo_history_fails_is_not_left_in_the_mask(monkeypatch, session, world):
+    """The contour and its log are one commit: without it, a failed history write left
+    an object the batch reported as failed but that was saved and could not be undone."""
+    import app.routes.websockets.annotation_handlers as handlers
+
+    record_create = handlers.history_db.record_create
+    calls = []
+
+    def fail_second(*args, **kwargs):
+        calls.append(args)
+        if len(calls) == 2:
+            raise RuntimeError("history write failed")
+        return record_create(*args, **kwargs)
+
+    monkeypatch.setattr(handlers.history_db, "record_create", fail_second)
+    mask = world["mask"]
+    outlines = [_outline(100, 100), _outline(300, 300), _outline(500, 500)]
+
+    reply = _run_add_handler(monkeypatch, session, mask, {"objects": outlines})[0]
+
+    results = reply.data["results"]
+    assert "error" in results[1]
+    assert _ids(session, mask) == {results[0]["contour_id"], results[2]["contour_id"]}
+    history_db.undo(mask.id, ANNOTATOR, session)
+    assert _ids(session, mask) == set()

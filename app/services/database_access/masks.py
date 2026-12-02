@@ -713,6 +713,7 @@ async def add_contour_to_mask(
         use_hierarchy: bool = True,
         hierarchy: ContourHierarchy | None = None,
         label_hierarchy=NOT_LOADED,
+        commit: bool = True,
 ):
     """
     Add a contour to an existing mask and fit it into the hierarchy.
@@ -736,6 +737,9 @@ async def add_contour_to_mask(
         Rebuilding it for every add is what made adding hundreds of objects slow.
     :param label_hierarchy: The dataset's taxonomy, when the caller has already loaded it
         (see :func:`load_label_hierarchy_of_mask`).
+    :param commit: False only flushes, so a caller that logs the object afterwards can
+        commit the contour and its log together. It then has to invalidate the
+        hierarchy cache again after its commit.
     """
     if not contour_to_add.x or not contour_to_add.y or len(contour_to_add.x) < 3 or len(contour_to_add.y) < 3 or len(contour_to_add.x) != len(contour_to_add.y):
         return None
@@ -778,7 +782,10 @@ async def add_contour_to_mask(
             reparented_info=adopted_info,
         )
 
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     hierarchy_cache.invalidate(mask_id)
 
     # SVG path computation for the frontend

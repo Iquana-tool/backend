@@ -40,7 +40,7 @@ from app.services.annotation_session.operations import (
     run_prompted_segmentation,
 )
 from app.schemas.permissions import Permission
-from app.services import ai_tools, image_status, model_label_mapping, provenance
+from app.services import ai_tools, hierarchy_cache, image_status, model_label_mapping, provenance
 from app.services.ai_tools import AiTool
 from app.services.activity_log.emit import emit_ai
 from app.services.annotation_session.state import AnnotationSessionState, Backends
@@ -722,7 +722,8 @@ async def handle_objects_add(websocket: WebSocket, client_msg: ClientMessage, st
                 )
             except Exception as exc:
                 # One bad object must not cost the others; the ones saved before it are
-                # committed already. The shared hierarchy may hold half of this one.
+                # committed already, and this one is rolled back whole (_save_object
+                # commits once at its end). The shared hierarchy may hold half of it.
                 logger.exception("Could not add object %d of %d to mask %s.",
                                  len(results) + 1, len(items), state.mask_id)
                 db.rollback()
@@ -1332,6 +1333,7 @@ async def _save_object(object_to_add: Contour, state: AnnotationSessionState, db
         reparented_info=reparented_info,
         hierarchy=hierarchy,
         label_hierarchy=label_hierarchy,
+        commit=False,
     )
     if response is None:
         logger.info(
@@ -1357,16 +1359,22 @@ async def _save_object(object_to_add: Contour, state: AnnotationSessionState, db
             model_label_mapping.apply_class_attributes(
                 db, dataset_id, model_key, provenance.contour_ids_of(response),
             )
-            if hasattr(db, "commit"):
-                db.commit()
     if source in provenance.AI_SOURCES:
         provenance.record_suggestions(db, provenance.contour_ids_of(response),
                                       source=source, model_key=model_key,
-                                      username=state.user_id, run_id=group_id)
+                                      username=state.user_id, run_id=group_id, commit=False)
     else:
-        provenance.mark_manual(db, provenance.contour_ids_of(response), origin=source)
+        provenance.mark_manual(db, provenance.contour_ids_of(response), origin=source, commit=False)
+    # Provenance swallows its own failures, but one that broke the session rolled
+    # back the uncommitted contour with it: fail the object rather than report it saved.
+    if db.get(Contours, response.id) is None:
+        raise RuntimeError("Logging the object failed and undid saving it.")
     history_db.record_create(db, state.mask_id, state.user_id, response.id,
-                             group_id=group_id, adopted_children=reparented_info)
+                             group_id=group_id, adopted_children=reparented_info, commit=False)
+    # One commit for the object and everything logged about it, so an object whose
+    # undo history fails is rolled back with it instead of staying un-undoable.
+    db.commit()
+    hierarchy_cache.invalidate(state.mask_id)
     return response
 
 

@@ -338,7 +338,7 @@ def _prune(db: Session, mask_id: int, username: str) -> None:
 
 
 def _record(db: Session, mask_id: int, username: str, action_type: str,
-            payload: dict, group_id: str | None = None) -> None:
+            payload: dict, group_id: str | None = None, commit: bool = True) -> None:
     """Append one row and invalidate the redo branch."""
     if mask_id is None or not username:
         return
@@ -357,12 +357,13 @@ def _record(db: Session, mask_id: int, username: str, action_type: str,
         undone=False,
     ))
     _prune(db, mask_id, username)
-    db.commit()
+    if commit:
+        db.commit()
 
 
 def record_create(db: Session, mask_id: int, username: str, contour_id: int,
                   group_id: str | None = None,
-                  adopted_children: list[dict] | None = None) -> None:
+                  adopted_children: list[dict] | None = None, commit: bool = True) -> None:
     """Record that ``contour_id`` was just added to the mask.
 
     If ``adopted_children`` is provided, those pre-existing children are excluded
@@ -378,7 +379,7 @@ def record_create(db: Session, mask_id: int, username: str, contour_id: int,
         "snapshot": snapshot,
         "adopted_children": adopted_children or [],
     }
-    _record(db, mask_id, username, ActionType.CREATE, payload, group_id)
+    _record(db, mask_id, username, ActionType.CREATE, payload, group_id, commit=commit)
 
 
 def record_delete(db: Session, mask_id: int, username: str, snapshot: dict,
