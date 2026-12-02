@@ -6,6 +6,7 @@ from ``state``, delegates the actual work to the reusable operations in
 service modules (for persistence), and sends a ``ServerMessage`` back to the client.
 """
 
+from dataclasses import dataclass
 from logging import getLogger
 from typing import Any
 from uuid import uuid4
@@ -39,7 +40,7 @@ from app.services.annotation_session.operations import (
     run_prompted_segmentation,
 )
 from app.schemas.permissions import Permission
-from app.services import ai_tools, image_status, model_label_mapping, provenance
+from app.services import ai_tools, hierarchy_cache, image_status, model_label_mapping, provenance
 from app.services.ai_tools import AiTool
 from app.services.activity_log.emit import emit_ai
 from app.services.annotation_session.state import AnnotationSessionState, Backends
@@ -455,26 +456,42 @@ def _get_label_ancestors(
     return ancestors, ancestor_distance
 
 
-async def handle_object_add(websocket: WebSocket, client_msg: ClientMessage, state: AnnotationSessionState):
-    """ Handle adding an object (manual drawing or model result) to the mask."""
-    # client_msg.data is already a parsed dict (the WebSocket layer decodes the
-    # JSON envelope), so validate it as an object — not as a JSON string.
-    contour = Contour.model_validate(client_msg.data)
-    use_hierarchy = client_msg.data.get("use_hierarchy", True)
+@dataclass
+class _ObjectToAdd:
+    """One object of an add request, checked and ready to save - or why it is not."""
+    contour: Contour | None = None
+    source: str = provenance.MANUAL
+    model_key: str | None = None
+    use_hierarchy: bool = True
+    error: str | None = None  # rejected outright
+    duplicate: bool = False  # an existing object already covers it
+
+
+async def _prepare_object_add(data: dict, state: AnnotationSessionState,
+                              hierarchy=None) -> _ObjectToAdd:
+    """Validate one object of an add request and resolve its parent.
+
+    Args:
+        data: The object as the client sent it (a ``Contour`` plus ``use_hierarchy``,
+            ``source``, ``model_key`` and ``added_by``).
+        hierarchy: The mask's current hierarchy when the caller keeps one across a
+            batch. Without it, a fresh one is loaded where the checks need it.
+    """
+    # data is already a parsed dict (the WebSocket layer decodes the JSON envelope),
+    # so validate it as an object — not as a JSON string.
+    contour = Contour.model_validate(data)
+    use_hierarchy = data.get("use_hierarchy", True)
     if not isinstance(use_hierarchy, bool) or (not use_hierarchy and contour.children):
-        await send_msg(websocket, ServerMessage(
-            id=client_msg.id, type=ServerMessageType.ERROR, success=False,
-            message="use_hierarchy must be a boolean; independent objects must be saved individually.", data=None,
-        ))
-        return
+        return _ObjectToAdd(
+            error="use_hierarchy must be a boolean; independent objects must be saved individually.")
     if not use_hierarchy:
         contour.parent_id = None
 
-    source = client_msg.data.get("source") if isinstance(client_msg.data, dict) else None
+    source = data.get("source")
     if not source:
         source = provenance.MANUAL
-    model_key = client_msg.data.get("model_key") if isinstance(client_msg.data, dict) else None
-    added_by = client_msg.data.get("added_by") if isinstance(client_msg.data, dict) else None
+    model_key = data.get("model_key")
+    added_by = data.get("added_by")
     # Provenance feeds the suggestion statistics, so a client may only claim a known origin,
     # and an AI origin only together with the model behind it.
     provenance_error = None
@@ -485,11 +502,7 @@ async def handle_object_add(websocket: WebSocket, client_msg: ClientMessage, sta
     elif source == provenance.MANUAL and model_key:
         provenance_error = "A manually drawn object cannot name a model_key."
     if provenance_error:
-        await send_msg(websocket, ServerMessage(
-            id=client_msg.id, type=ServerMessageType.ERROR, success=False,
-            message=provenance_error, data=None,
-        ))
-        return
+        return _ObjectToAdd(error=provenance_error)
     is_instance_prediction = source == SuggestionSource.INSTANCE_SEGMENTATION
 
     is_manual = (
@@ -506,7 +519,6 @@ async def handle_object_add(websocket: WebSocket, client_msg: ClientMessage, sta
         # Model / AI results: validate explicit parents against dataset label ancestry
         # and spatial containment. If parent_id is missing (or invalid), resolve via
         # valid focused contour or fallback containing objects only when focus mode is active.
-        hierarchy = None
         hierarchy_is_fresh = False
         allowed_ancestors: set[int] = set()
         ancestor_distance: dict[int, int] = {}
@@ -518,7 +530,9 @@ async def handle_object_add(websocket: WebSocket, client_msg: ClientMessage, sta
         )
         if needs_parent_check:
             with get_context_session() as db:
-                if getattr(state, "mask_id", None) is not None:
+                if hierarchy is not None:
+                    hierarchy_is_fresh = True
+                elif getattr(state, "mask_id", None) is not None:
                     try:
                         hierarchy = await masks_db.get_contour_hierarchy_of_mask(state.mask_id, db)
                         state.contour_hierarchy = hierarchy
@@ -615,14 +629,36 @@ async def handle_object_add(websocket: WebSocket, client_msg: ClientMessage, sta
                 for existing in existing_same_label
             )
             if duplicate:
-                await send_msg(websocket, ServerMessage(
-                    id=client_msg.id,
-                    type=ServerMessageType.SUCCESS,
-                    success=True,
-                    message="Object was skipped because it duplicates an existing object.",
-                    data={"skipped": True, "duplicate": True},
-                ))
-                return
+                return _ObjectToAdd(duplicate=True)
+
+    return _ObjectToAdd(contour=contour, source=source, model_key=model_key,
+                        use_hierarchy=use_hierarchy)
+
+
+async def handle_object_add(websocket: WebSocket, client_msg: ClientMessage, state: AnnotationSessionState):
+    """ Handle adding an object (manual drawing or model result) to the mask.
+
+    ``objects`` (a list) adds several at once; see :func:`handle_objects_add`.
+    """
+    if isinstance(client_msg.data, dict) and "objects" in client_msg.data:
+        await handle_objects_add(websocket, client_msg, state)
+        return
+    prepared = await _prepare_object_add(client_msg.data, state)
+    if prepared.error:
+        await send_msg(websocket, ServerMessage(
+            id=client_msg.id, type=ServerMessageType.ERROR, success=False,
+            message=prepared.error, data=None,
+        ))
+        return
+    if prepared.duplicate:
+        await send_msg(websocket, ServerMessage(
+            id=client_msg.id,
+            type=ServerMessageType.SUCCESS,
+            success=True,
+            message="Object was skipped because it duplicates an existing object.",
+            data={"skipped": True, "duplicate": True},
+        ))
+        return
 
     # Persist via the shared helper, exactly like the AI add flow: it inserts the
     # contour into the DB first (which assigns the real integer id and computes
@@ -632,8 +668,91 @@ async def handle_object_add(websocket: WebSocket, client_msg: ClientMessage, sta
     # the DB insert, which made the client invent a bogus (decimal) id for the new
     # object and rebuild from the full hierarchy — blanking every other object's
     # label until the next page reload.
-    await add_object(contour, websocket, client_msg, state, source=source, model_key=model_key,
-                     use_hierarchy=use_hierarchy)
+    await add_object(prepared.contour, websocket, client_msg, state, source=prepared.source,
+                     model_key=prepared.model_key, use_hierarchy=prepared.use_hierarchy)
+
+
+async def handle_objects_add(websocket: WebSocket, client_msg: ClientMessage, state: AnnotationSessionState):
+    """ Add several objects in one request.
+
+    ``objects`` lists them in the single-object form; every other field of the request
+    (``source``, ``model_key``, ``added_by``, ``use_hierarchy``) applies to each object
+    that does not set it itself. They are checked and saved one after another, as one
+    request each would be - a later object is fitted around the earlier ones, and one
+    that duplicates an earlier one is skipped - but they share one hierarchy instead of
+    rebuilding it from the database three times per object, they are undone in one
+    step, and the client gets one reply. One request per object made adding a few
+    hundred outlines take minutes.
+
+    The reply is one OBJECT_ADDED carrying the mask's whole hierarchy (the client
+    replaces its object list in one update) and ``results``: per object, in request
+    order, ``{"contour_id": id}``, ``{"skipped": true}`` (``"duplicate": true`` when an
+    existing object already covers it) or ``{"error": message}``.
+    """
+    data = client_msg.data or {}
+    items = data.get("objects")
+    if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+        await send_msg(websocket, ServerMessage(
+            id=client_msg.id, type=ServerMessageType.ERROR, success=False,
+            message="objects must be a list of objects.", data=None,
+        ))
+        return
+    shared = {key: value for key, value in data.items() if key != "objects"}
+    group_id = history_db.new_group_id() if len(items) > 1 else None
+
+    results: list[dict] = []
+    with get_context_session() as db:
+        label_hierarchy = await masks_db.load_label_hierarchy_of_mask(state.mask_id, db)
+        hierarchy = None
+        for item in items:
+            if hierarchy is None:
+                hierarchy = await masks_db.get_contour_hierarchy_of_mask(state.mask_id, db)
+            try:
+                prepared = await _prepare_object_add({**shared, **item}, state, hierarchy=hierarchy)
+                if prepared.error:
+                    results.append({"error": prepared.error})
+                    continue
+                if prepared.duplicate:
+                    results.append({"skipped": True, "duplicate": True})
+                    continue
+                saved = await _save_object(
+                    prepared.contour, state, db, group_id=group_id, source=prepared.source,
+                    model_key=prepared.model_key, use_hierarchy=prepared.use_hierarchy,
+                    hierarchy=hierarchy, label_hierarchy=label_hierarchy,
+                )
+            except Exception as exc:
+                # One bad object must not cost the others; the ones saved before it are
+                # committed already, and this one is rolled back whole (_save_object
+                # commits once at its end). The shared hierarchy may hold half of it.
+                logger.exception("Could not add object %d of %d to mask %s.",
+                                 len(results) + 1, len(items), state.mask_id)
+                db.rollback()
+                hierarchy = None
+                results.append({"error": str(exc) or type(exc).__name__})
+                continue
+            if not prepared.use_hierarchy:
+                # Saved outside the hierarchy, so the shared one does not know it.
+                hierarchy = None
+            results.append({"skipped": True} if saved is None else {"contour_id": saved.id})
+        hierarchy, payload = await masks_db.get_cached_contour_hierarchy_of_mask(state.mask_id, db)
+    state.contour_hierarchy = hierarchy
+
+    added = sum(1 for result in results if "contour_id" in result)
+    skipped = sum(1 for result in results if result.get("skipped"))
+    failed = sum(1 for result in results if "error" in result)
+    await send_msg(websocket, ServerMessage(
+        id=client_msg.id,
+        type=ServerMessageType.OBJECT_ADDED,
+        success=True,
+        message=f"Added {added} of {len(items)} objects.",
+        data={
+            **payload,
+            "results": results,
+            "added_count": added,
+            "skipped_count": skipped,
+            "failed_count": failed,
+        },
+    ))
 
 
 async def handle_object_finalise(websocket: WebSocket, client_msg: ClientMessage, state: AnnotationSessionState):
@@ -1189,6 +1308,76 @@ async def handle_instance_segmentation(websocket: WebSocket, client_msg: ClientM
     ))
 
 
+async def _save_object(object_to_add: Contour, state: AnnotationSessionState, db, *,
+                       group_id: str | None, source: str, model_key: str | None,
+                       use_hierarchy: bool, hierarchy=None, label_hierarchy=masks_db.NOT_LOADED,
+                       reparented_ids: list[int] | None = None,
+                       reparented_info: list[dict] | None = None):
+    """Save one new object and log it: class attributes, provenance and undo history.
+
+    ``hierarchy`` and ``label_hierarchy`` let a batch share what each add would
+    otherwise load again (see ``masks_db.add_contour_to_mask``).
+
+    Returns:
+        The saved contour, or None when hierarchy fitting left nothing of it.
+    """
+    reparented_ids = [] if reparented_ids is None else reparented_ids
+    reparented_info = [] if reparented_info is None else reparented_info
+    response = await masks_db.add_contour_to_mask(
+        mask_id=state.mask_id,
+        contour_to_add=object_to_add,
+        db=db,
+        use_hierarchy=use_hierarchy,
+        author_username=state.user_id,
+        reparented_contour_ids=reparented_ids,
+        reparented_info=reparented_info,
+        hierarchy=hierarchy,
+        label_hierarchy=label_hierarchy,
+        commit=False,
+    )
+    if response is None:
+        logger.info(
+            "Skipped contour on mask %s because hierarchy fitting removed all pixels.",
+            state.mask_id,
+        )
+        return None
+    if getattr(object_to_add, "model_class", None) and model_key:
+        dataset_id = getattr(getattr(state, "image_db", None), "dataset_id", None) or getattr(state, "dataset_id", None)
+        if dataset_id is None and getattr(state, "image_id", None) is not None:
+            try:
+                dataset_id = dataset_id_for_image(state.image_id, db)
+            except Exception:
+                pass
+        if dataset_id is None and getattr(state, "mask_id", None) is not None:
+            try:
+                mask_row = db.get(Masks, state.mask_id) if hasattr(db, "get") else db.query(Masks).get(state.mask_id)
+                if mask_row is not None and mask_row.image_id is not None:
+                    dataset_id = dataset_id_for_image(mask_row.image_id, db)
+            except Exception:
+                pass
+        if dataset_id is not None:
+            model_label_mapping.apply_class_attributes(
+                db, dataset_id, model_key, provenance.contour_ids_of(response),
+            )
+    if source in provenance.AI_SOURCES:
+        provenance.record_suggestions(db, provenance.contour_ids_of(response),
+                                      source=source, model_key=model_key,
+                                      username=state.user_id, run_id=group_id, commit=False)
+    else:
+        provenance.mark_manual(db, provenance.contour_ids_of(response), origin=source, commit=False)
+    # Provenance swallows its own failures, but one that broke the session rolled
+    # back the uncommitted contour with it: fail the object rather than report it saved.
+    if db.get(Contours, response.id) is None:
+        raise RuntimeError("Logging the object failed and undid saving it.")
+    history_db.record_create(db, state.mask_id, state.user_id, response.id,
+                             group_id=group_id, adopted_children=reparented_info, commit=False)
+    # One commit for the object and everything logged about it, so an object whose
+    # undo history fails is rolled back with it instead of staying un-undoable.
+    db.commit()
+    hierarchy_cache.invalidate(state.mask_id)
+    return response
+
+
 async def add_object(object_to_add: Contour, websocket: WebSocket, client_msg: ClientMessage,
                      state: AnnotationSessionState, group_id: str | None = None,
                      source: str = provenance.MANUAL, model_key: str | None = None,
@@ -1212,54 +1401,14 @@ async def add_object(object_to_add: Contour, websocket: WebSocket, client_msg: C
     reparented_ids: list[int] = []
     reparented_info: list[dict] = []
     with get_context_session() as db:
-        response = await masks_db.add_contour_to_mask(
-            mask_id=state.mask_id,
-            contour_to_add=object_to_add,
-            db=db,
-            use_hierarchy=use_hierarchy,
-            author_username=state.user_id,
-            reparented_contour_ids=reparented_ids,
-            reparented_info=reparented_info,
-        )
-        if response is None:
-            logger.info(
-                "Skipped contour on mask %s because hierarchy fitting removed all pixels.",
-                state.mask_id,
-            )
-        else:
-            if getattr(object_to_add, "model_class", None) and model_key:
-                dataset_id = getattr(getattr(state, "image_db", None), "dataset_id", None) or getattr(state, "dataset_id", None)
-                if dataset_id is None and getattr(state, "image_id", None) is not None:
-                    try:
-                        dataset_id = dataset_id_for_image(state.image_id, db)
-                    except Exception:
-                        pass
-                if dataset_id is None and getattr(state, "mask_id", None) is not None:
-                    try:
-                        mask_row = db.get(Masks, state.mask_id) if hasattr(db, "get") else db.query(Masks).get(state.mask_id)
-                        if mask_row is not None and mask_row.image_id is not None:
-                            dataset_id = dataset_id_for_image(mask_row.image_id, db)
-                    except Exception:
-                        pass
-                if dataset_id is not None:
-                    model_label_mapping.apply_class_attributes(
-                        db, dataset_id, model_key, provenance.contour_ids_of(response),
-                    )
-                    if hasattr(db, "commit"):
-                        db.commit()
-            if source in provenance.AI_SOURCES:
-                provenance.record_suggestions(db, provenance.contour_ids_of(response),
-                                              source=source, model_key=model_key,
-                                              username=state.user_id, run_id=group_id)
-            else:
-                provenance.mark_manual(db, provenance.contour_ids_of(response), origin=source)
-            history_db.record_create(db, state.mask_id, state.user_id, response.id,
-                                     group_id=group_id, adopted_children=reparented_info)
-            if getattr(state, "mask_id", None) is not None:
-                try:
-                    state.contour_hierarchy = await masks_db.get_contour_hierarchy_of_mask(state.mask_id, db)
-                except Exception:
-                    pass
+        response = await _save_object(object_to_add, state, db, group_id=group_id, source=source,
+                                      model_key=model_key, use_hierarchy=use_hierarchy,
+                                      reparented_ids=reparented_ids, reparented_info=reparented_info)
+        if response is not None and getattr(state, "mask_id", None) is not None:
+            try:
+                state.contour_hierarchy = await masks_db.get_contour_hierarchy_of_mask(state.mask_id, db)
+            except Exception:
+                pass
     if response is None:
         await send_msg(websocket, ServerMessage(
             id=client_msg.id,

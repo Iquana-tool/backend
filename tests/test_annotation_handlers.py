@@ -1227,7 +1227,7 @@ def test_add_object_broadcasts_reparented_children(monkeypatch):
     parent_input = box(0.2, 0.2, 0.8, 0.8)
     parent_persisted = box(0.2, 0.2, 0.8, 0.8, contour_id=500)
 
-    db = object()
+    db = MagicMock()  # _save_object commits and checks the saved row is still there
 
     @contextmanager
     def context_session():

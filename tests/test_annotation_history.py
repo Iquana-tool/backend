@@ -466,3 +466,179 @@ def test_the_single_contour_id_form_still_works(monkeypatch, session, world):
 
     assert _ids(session, mask) == set()
     assert sent[0].data["deleted_contours"] == [contour_id]
+
+
+# --------------------------------------------------------------------------- #
+# Adding several objects at once ("Add this object" on many outlines, model runs)
+# --------------------------------------------------------------------------- #
+def _run_add_handler(monkeypatch, session, mask, data):
+    """Run the OBJECT_ADD_MANUAL handler on this session; returns the messages it sent."""
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from iquana_toolbox.schemas.networking.websockets.annotation_session import ClientMessage
+
+    import app.routes.websockets.annotation_handlers as handlers
+
+    sent = []
+
+    async def send(_websocket, message):
+        sent.append(message)
+
+    @contextmanager
+    def context_session():
+        yield session
+
+    monkeypatch.setattr(handlers, "send_msg", send)
+    monkeypatch.setattr(handlers, "get_context_session", context_session)
+    state = SimpleNamespace(mask_id=mask.id, user_id=ANNOTATOR, focussed_contour_id=None,
+                            contour_hierarchy=None)
+    msg = ClientMessage(id="add-1", type="object_add_manual", data=data)
+    asyncio.run(handlers.handle_object_add(None, msg, state))
+    return sent
+
+
+def _outline(cx_px, cy_px, half=20, label_id=None):
+    """An object as the client sends it."""
+    contour = _contour(cx_px, cy_px, half, label_id)
+    return {"x": contour.x, "y": contour.y, "label_id": label_id, "confidence": 1.0}
+
+
+def _second_mask(session, world):
+    image = Images(dataset_id=world["image"].dataset_id, file_name="b.png", file_path="/tmp/b.png",
+                   thumbnail_file_path="/tmp/tb.png", width=WIDTH, height=HEIGHT,
+                   color_mode="RGB", scale_x=1.0, scale_y=1.0, unit="px")
+    session.add(image)
+    session.flush()
+    mask = Masks(image_id=image.id, fully_annotated=False, file_path="/tmp/mb.png")
+    session.add(mask)
+    session.commit()
+    return mask
+
+
+def _shape_of(session, mask, ids):
+    """Each saved object's outline and the position of its parent among ``ids``."""
+    rows = {row.id: row for row in session.query(Contours).filter_by(mask_id=mask.id)}
+    position = {cid: i for i, cid in enumerate(ids)}
+    return [
+        (
+            [round(v, 4) for v in rows[cid].x],
+            [round(v, 4) for v in rows[cid].y],
+            rows[cid].label_id,
+            position.get(rows[cid].parent_id),
+        )
+        for cid in ids
+    ]
+
+
+def test_several_objects_are_added_in_one_request_and_undone_in_one_step(monkeypatch, session, world):
+    mask = world["mask"]
+    keep = _add(session, mask, cx=900, cy=900).id
+    outlines = [_outline(100 + i * 100, 100) for i in range(5)]
+
+    sent = _run_add_handler(monkeypatch, session, mask, {"objects": outlines})
+
+    # One reply for all of them, carrying the whole hierarchy so the client replaces
+    # its object list in one update, and a result per object in request order.
+    assert len(sent) == 1
+    reply = sent[0]
+    assert reply.type == "object_added" and reply.success
+    added = [result["contour_id"] for result in reply.data["results"]]
+    assert len(added) == 5
+    assert _ids(session, mask) == {keep, *added}
+    assert {c["id"] for c in reply.data["root_contours"]} == {keep, *added}
+
+    history_db.undo(mask.id, ANNOTATOR, session)
+    assert _ids(session, mask) == {keep}
+
+
+def test_a_batch_saves_exactly_what_one_request_per_object_would(monkeypatch, session, world):
+    """Fitting and adoption see the earlier objects of the batch, as they would see
+    earlier requests: the shared hierarchy must stay as current as a rebuilt one."""
+    colony = Labels(dataset_id=world["image"].dataset_id, name="colony", value=3)
+    session.add(colony)
+    session.flush()
+    polyp = Labels(dataset_id=world["image"].dataset_id, name="polyp", value=4, parent_id=colony.id)
+    session.add(polyp)
+    session.commit()
+    outlines = [
+        _outline(200, 200, label_id=world["coral"].id),
+        _outline(220, 210, label_id=world["coral"].id),  # overlaps the first: clipped
+        _outline(600, 600, half=10, label_id=polyp.id),
+        _outline(600, 600, half=80, label_id=colony.id),  # adopts the polyp before it
+        _outline(620, 620, half=10, label_id=polyp.id),
+        _outline(205, 205, half=5, label_id=world["coral"].id),  # inside the first: nothing left
+    ]
+
+    batch_mask = world["mask"]
+    reply = _run_add_handler(monkeypatch, session, batch_mask, {"objects": outlines})[0]
+    batch_results = reply.data["results"]
+
+    one_by_one_mask = _second_mask(session, world)
+    single_results = []
+    for outline in outlines:
+        message = _run_add_handler(monkeypatch, session, one_by_one_mask, outline)[0]
+        single_results.append({"skipped": True} if message.data.get("skipped")
+                              else {"contour_id": message.data["id"]})
+
+    assert [("skipped" in r) for r in batch_results] == [("skipped" in r) for r in single_results]
+    assert batch_results[-1] == {"skipped": True}
+    batch_ids = [r["contour_id"] for r in batch_results if "contour_id" in r]
+    single_ids = [r["contour_id"] for r in single_results if "contour_id" in r]
+    assert _shape_of(session, batch_mask, batch_ids) == _shape_of(session, one_by_one_mask, single_ids)
+    # The colony adopted the polyp that came before it.
+    assert _shape_of(session, batch_mask, batch_ids)[2][3] == 3
+
+
+def test_a_prediction_duplicating_an_earlier_one_in_the_batch_is_skipped(monkeypatch, session, world):
+    label = world["coral"].id
+    outlines = [_outline(300, 300, label_id=label), _outline(305, 305, label_id=label),
+                _outline(700, 700, label_id=label)]
+
+    reply = _run_add_handler(monkeypatch, session, world["mask"], {
+        "objects": outlines, "source": "instance_segmentation", "model_key": "m",
+    })[0]
+
+    results = reply.data["results"]
+    assert "contour_id" in results[0] and "contour_id" in results[2]
+    assert results[1] == {"skipped": True, "duplicate": True}
+    assert reply.data["added_count"] == 2 and reply.data["skipped_count"] == 1
+
+
+def test_one_bad_object_does_not_cost_the_others(monkeypatch, session, world):
+    mask = world["mask"]
+    outlines = [_outline(100, 100), {**_outline(300, 300), "source": "made_up"}, _outline(500, 500)]
+
+    reply = _run_add_handler(monkeypatch, session, mask, {"objects": outlines})[0]
+
+    results = reply.data["results"]
+    assert "error" in results[1]
+    assert {results[0]["contour_id"], results[2]["contour_id"]} == _ids(session, mask)
+    assert reply.data["failed_count"] == 1
+
+
+def test_an_object_whose_undo_history_fails_is_not_left_in_the_mask(monkeypatch, session, world):
+    """The contour and its log are one commit: without it, a failed history write left
+    an object the batch reported as failed but that was saved and could not be undone."""
+    import app.routes.websockets.annotation_handlers as handlers
+
+    record_create = handlers.history_db.record_create
+    calls = []
+
+    def fail_second(*args, **kwargs):
+        calls.append(args)
+        if len(calls) == 2:
+            raise RuntimeError("history write failed")
+        return record_create(*args, **kwargs)
+
+    monkeypatch.setattr(handlers.history_db, "record_create", fail_second)
+    mask = world["mask"]
+    outlines = [_outline(100, 100), _outline(300, 300), _outline(500, 500)]
+
+    reply = _run_add_handler(monkeypatch, session, mask, {"objects": outlines})[0]
+
+    results = reply.data["results"]
+    assert "error" in results[1]
+    assert _ids(session, mask) == {results[0]["contour_id"], results[2]["contour_id"]}
+    history_db.undo(mask.id, ANNOTATOR, session)
+    assert _ids(session, mask) == set()

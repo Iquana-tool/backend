@@ -119,14 +119,16 @@ def _scope(db: Session, mask_id: int) -> tuple[int | None, int | None]:
 
 
 @_safely("manual origin")
-def mark_manual(db: Session, contour_ids: Iterable[int], origin: str = MANUAL) -> None:
-    """Stamp objects drawn by hand (or imported) with their origin. Commits."""
+def mark_manual(db: Session, contour_ids: Iterable[int], origin: str = MANUAL,
+                commit: bool = True) -> None:
+    """Stamp objects drawn by hand (or imported) with their origin. Commits unless told not to."""
     ids = [cid for cid in contour_ids if cid is not None]
     if not ids:
         return
     (db.query(Contours).filter(Contours.id.in_(ids), Contours.origin.is_(None))
      .update({Contours.origin: origin}, synchronize_session=False))
-    db.commit()
+    if commit:
+        db.commit()
 
 
 @_safely("suggestion log")
