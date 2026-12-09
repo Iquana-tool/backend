@@ -278,6 +278,7 @@ async def get_all_datasets(
             "shared_with": [u.username for u in ds.shared_with],
             # The workspace and menus read AI tool switches from this list.
             "disabled_ai_tools": ds.disabled_ai_tools,
+            "llm_images_allowed": ds.llm_images_allowed,
             # What *this* caller may do, so the UI can hide actions it would reject.
             "my_role": user.role_for(ds.id).value if user.role_for(ds.id) else None,
             "my_permissions": sorted(p.value for p in user.permissions_for(ds.id)),
@@ -317,6 +318,7 @@ async def update_dataset_settings(
         dataset_id: int,
         require_independent_review: bool | None = None,
         disabled_ai_tools: str | None = None,
+        llm_images_allowed: bool | None = None,
         db: Session = Depends(get_session),
         user: AuthenticatedUser = Depends(require(Permission.DATASET_UPDATE))
 ):
@@ -329,6 +331,10 @@ async def update_dataset_settings(
 
     `disabled_ai_tools` is the full comma-separated list of AI tools to switch off
     (see `app.services.ai_tools.AiTool`); send it empty to switch every tool back on.
+
+    `llm_images_allowed` lets LLM features send this dataset's images to the provider of
+    the key in use. Off by default: unlike text, images often carry what a dataset must
+    not share (patients, unpublished results).
     """
     dataset = await datasets_db.get_dataset(dataset_id, db=db)
     if dataset is None:
@@ -338,12 +344,15 @@ async def update_dataset_settings(
     if disabled_ai_tools is not None:
         names = [name.strip() for name in disabled_ai_tools.split(",") if name.strip()]
         dataset.disabled_ai_tools = ai_tools.format_tools(ai_tools.validate(names)) or None
+    if llm_images_allowed is not None:
+        dataset.llm_images_allowed = llm_images_allowed
     db.commit()
     return {
         "success": True,
         "message": "Dataset settings updated.",
         "require_independent_review": dataset.require_independent_review,
         "disabled_ai_tools": sorted(ai_tools.parse(dataset.disabled_ai_tools)),
+        "llm_images_allowed": dataset.llm_images_allowed,
     }
 
 

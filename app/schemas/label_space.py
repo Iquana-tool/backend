@@ -84,3 +84,5 @@ class LabelSpaceConfigResponse(BaseModel):
     model: str | None = None
     source: str | None = Field(
         None, description="Whose key would be used: 'personal', 'organization' or 'instance'.")
+    reason: str | None = Field(
+        None, description="Why generation is unavailable: no key, or LLMs switched off for the dataset.")

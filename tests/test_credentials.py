@@ -29,7 +29,7 @@ from app.routes.general.organizations import router as organizations_router
 from app.routes.services import label_space_router
 from app.schemas.auth_user import AuthenticatedUser
 from app.schemas.label_space import LabelSpaceDraft
-from app.services import secrets
+from app.services import llm, secrets
 from app.services import settings as settings_service
 from app.services.auth import get_current_user
 from app.services.credentials import resolve_llm
@@ -273,21 +273,17 @@ def test_organisation_admins_decide_on_personal_keys(ctx):
 
 def test_the_assistant_reports_whose_key_it_would_use(ctx):
     assert ctx["as"]("bob").get("/label_space/config").json() == {
-        "enabled": True, "model": "openai/gpt-4o", "source": "organization"}
+        "enabled": True, "model": "openai/gpt-4o", "source": "organization", "reason": None}
 
 
 def test_the_assistant_calls_with_the_resolved_key_and_records_its_use(ctx, monkeypatch):
     sent = {}
 
-    class FakeCompletions:
-        def create(self, **kwargs):
-            sent.update(kwargs)
-            return LabelSpaceDraft.model_validate({"labels": [{"name": "Coral"}]})
+    def fake_send(kwargs):
+        sent.update(kwargs)
+        return LabelSpaceDraft.model_validate({"labels": [{"name": "Coral"}]}), None
 
-    class FakeClient:
-        chat = type("Chat", (), {"completions": FakeCompletions()})()
-
-    monkeypatch.setattr(label_space_router.service, "_client", lambda: FakeClient())
+    monkeypatch.setattr(llm, "_send", fake_send)
 
     response = ctx["as"]("bob").post("/label_space/generate", json={"description": "reef photos"})
 

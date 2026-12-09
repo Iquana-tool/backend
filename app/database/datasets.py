@@ -1,4 +1,4 @@
-from sqlalchemy import JSON, Boolean, Column, ForeignKey, Index, Integer, String
+from sqlalchemy import JSON, Boolean, Column, ForeignKey, Index, Integer, String, false
 from sqlalchemy.orm import relationship
 
 from . import database
@@ -36,6 +36,10 @@ class Datasets(database):
     # AI tools switched off for this dataset, comma-separated (see app.services.ai_tools).
     # Empty or NULL means every tool is available.
     disabled_ai_tools = Column(String(255), nullable=True)
+    # Whether LLM features may send this dataset's images to the LLM provider. Off by
+    # default, unlike the AI tool switches: images leave the instance with it, to
+    # whichever provider the key in use belongs to (see app.services.llm).
+    llm_images_allowed = Column(Boolean, nullable=False, default=False, server_default=false())
     # The queue settings a curator recommends, per queue ("annotation", "review"): each
     # {"settings", "reason", "updated_by", "updated_at"} (see app.services.queue_recommendation).
     # NULL when nothing is recommended.

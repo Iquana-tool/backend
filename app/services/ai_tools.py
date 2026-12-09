@@ -36,6 +36,9 @@ class AiTool(StrEnum):
     BATCH_INFERENCE = "batch_inference"
     #: Carry an object from the slices it is drawn on to the rest of a stack.
     PROPAGATION = "propagation"
+    #: Assistants that send this dataset's text (descriptions, labels, metadata) to an LLM.
+    #: Images additionally need ``datasets.llm_images_allowed`` (see app.services.llm).
+    LLM = "llm"
 
 
 def parse(raw: str | None) -> frozenset[AiTool]:
