@@ -32,6 +32,7 @@ from app.routes.general.status import router as status_router
 from app.routes.general.activity_log import router as activity_log_router
 from app.routes.services.suggestion_router import router as suggestion_segmentation_router
 from app.routes.services.annotation_plan_router import router as annotation_plan_router
+from app.routes.general.setup_assistant import router as setup_assistant_router
 from app.routes.services.label_space_router import router as label_space_router
 from app.routes.services.prompted_router import router as prompted_segmentation_router
 from app.routes.services.instance_seg_router import router as instance_segmentation_router
@@ -177,6 +178,7 @@ def create_app():
     app.include_router(model_label_mapping_router)
     app.include_router(label_space_router)
     app.include_router(annotation_plan_router)
+    app.include_router(setup_assistant_router)
     app.include_router(cross_image_router)
     # Dataset-wide inference: orchestrates the services above over every image via Celery.
     app.include_router(batch_inference_router)

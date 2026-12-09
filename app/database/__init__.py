@@ -98,6 +98,7 @@ def import_models():
         queue_prep_jobs,
         rejections,
         scene_graph,
+        setup_chat,
         stacks,
         activity_log_settings,
         user_events,

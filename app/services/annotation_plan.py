@@ -39,14 +39,17 @@ from app.services import llm
 from app.services.ai_services.label_space import LABEL_RULES, _count, _depth
 from app.services.credentials import LlmConfig
 
-_SYSTEM_PROMPT = """You help people prepare the annotation of an image dataset.
+_INTRO = """You help people prepare the annotation of an image dataset.
 The user describes what the data is, where it comes from and what they want to achieve.
 You answer with:
 1. `measurements`: the numbers that achieve the goal, in the grammar below.
 2. `labels`: the label space (labels with attributes) that has to be annotated so that
    every measurement can be computed. Nothing more.
 
-Measurement grammar. Every measurement has:
+"""
+
+#: The measurement grammar and the label rules. Shared with the setup assistant.
+PLAN_RULES = """Measurement grammar. Every measurement has:
 - `subject`: the label whose objects are measured (one row per object).
 - `quantity`, one of:
   - `metric`: a key from the metric catalog in the user message, computed from the
@@ -77,6 +80,8 @@ Rules for the label space:
 """ + LABEL_RULES + """
 - Add only labels and attributes that a measurement needs, plus the parents they are
   part of. If the user already has labels, keep them and extend them."""
+
+_SYSTEM_PROMPT = _INTRO + PLAN_RULES
 
 PROMPT = llm.Prompt(name="annotation_plan", system=_SYSTEM_PROMPT)
 
