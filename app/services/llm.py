@@ -194,10 +194,15 @@ def _store_prompt(db: Session, prompt: Prompt, response_schema: str | None) -> s
 def structured(config: LlmConfig, db: Session, *, username: str | None, feature: str,
                prompt: Prompt, response_model: type[T], messages: list[dict],
                dataset_id: int | None = None, model: str | None = None,
-               temperature: float = 0.2, max_retries: int = 2) -> T:
+               temperature: float = 0.2, max_retries: int = 2,
+               context: dict[str, Any] | None = None) -> T:
     """Ask for an answer that validates as `response_model`, and log the call.
 
     `messages` are the user (and assistant) turns; the system prompt comes from `prompt`.
+    `context` is handed to the validators of `response_model` (Pydantic's validation
+    context), so they can check the answer against the database; a validator that raises
+    makes Instructor send the error back to the model and retry.
+
     Provider errors become a 502. Nothing the provider says is trusted beyond the
     validation of `response_model`: callers still check the answer against the database.
     """
@@ -217,6 +222,8 @@ def structured(config: LlmConfig, db: Session, *, username: str | None, feature:
     )
     if config.api_base:
         kwargs["api_base"] = config.api_base
+    if context is not None:
+        kwargs["context"] = context
 
     started = time.monotonic()
     error: Exception | None = None
