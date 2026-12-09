@@ -500,13 +500,15 @@ def checklist(db: Session, dataset: Datasets, view_: ProposalView) -> list[Check
     return items
 
 
-def state(db: Session, dataset: Datasets, enabled: bool, reason: str | None) -> AssistantState:
+def state(db: Session, dataset: Datasets, enabled: bool, reason: str | None,
+          model: str | None = None, key_source: str | None = None) -> AssistantState:
     messages = [ChatMessage(id=m.id, role=m.role, content=m.content, created_at=m.created_at,
                             created_by=m.created_by, suggestions=m.suggestions or [],
                             wants_image=bool(m.wants_image), image_ids=m.image_ids or [])
                 for m in _messages(db, dataset.id)]
     proposal = view(db, dataset, current_proposal(db, dataset))
-    return AssistantState(enabled=enabled, reason=reason, images_allowed=bool(dataset.llm_images_allowed),
+    return AssistantState(enabled=enabled, reason=reason, model=model, key_source=key_source,
+                          images_allowed=bool(dataset.llm_images_allowed),
                           messages=messages, proposal=proposal, checklist=checklist(db, dataset, proposal))
 
 

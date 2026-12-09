@@ -28,7 +28,9 @@ def _dataset(db: Session, dataset_id: int) -> Datasets:
 
 def _state(db: Session, user: AuthenticatedUser, dataset: Datasets) -> AssistantState:
     config, reason = llm.availability(user, db, dataset.id)
-    return setup_assistant.state(db, dataset, enabled=config is not None, reason=reason)
+    return setup_assistant.state(db, dataset, enabled=config is not None, reason=reason,
+                                 model=config.model if config else None,
+                                 key_source=config.source if config else None)
 
 
 @router.get("", response_model=AssistantState)

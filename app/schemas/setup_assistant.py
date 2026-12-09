@@ -106,6 +106,10 @@ class AssistantState(BaseModel):
     #: Whether the assistant can run for this caller, and if not, why.
     enabled: bool
     reason: str | None = None
+    #: The LiteLLM model id that answers, and whose key pays: "personal", "organization"
+    #: or "instance". Shown in the chat, so the user knows what they are talking to.
+    model: str | None = None
+    key_source: str | None = None
     images_allowed: bool = False
     messages: list[ChatMessage]
     proposal: ProposalView

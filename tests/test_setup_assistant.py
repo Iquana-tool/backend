@@ -135,6 +135,7 @@ def test_the_assistant_opens_with_what_the_server_knows_and_without_images(ctx):
 
     state = _post(ctx).json()
 
+    assert (state["model"], state["key_source"]) == ("openai/gpt-4o", "instance")
     [greeting] = state["messages"]
     assert (greeting["role"], greeting["wants_image"], greeting["suggestions"]) == ("assistant", True, ["Show one image"])
     assert state["proposal"]["description"] == "Photos of coral fragments, control vs. heat."
