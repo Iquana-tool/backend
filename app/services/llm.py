@@ -174,6 +174,11 @@ def _cost(model: str, input_tokens: int | None, output_tokens: int | None) -> fl
     return prompt_cost + completion_cost
 
 
+def _redact(text: str, secret: str) -> str:
+    """`text` without the API key. Some providers echo a rejected key in their error."""
+    return text.replace(secret, "***") if secret else text
+
+
 def _store_prompt(db: Session, prompt: Prompt, response_schema: str | None) -> str:
     version = prompt.version(response_schema)
     if db.get(LlmPrompts, version) is None:
@@ -225,7 +230,7 @@ def structured(config: LlmConfig, db: Session, *, username: str | None, feature:
     except Exception as exc:  # noqa: BLE001 - normalise any provider error
         error = exc
         usage = getattr(exc, "total_usage", None)
-        logger.warning("LLM call for %s failed: %s", feature, exc)
+        logger.warning("LLM call for %s failed: %s", feature, _redact(str(exc), config.api_key))
     duration_ms = int((time.monotonic() - started) * 1000)
 
     input_tokens, output_tokens = _tokens(usage)
@@ -235,12 +240,12 @@ def structured(config: LlmConfig, db: Session, *, username: str | None, feature:
         model=model_id, prompt_hash=prompt_hash, input_tokens=input_tokens,
         output_tokens=output_tokens, cost_usd=_cost(model_id, input_tokens, output_tokens),
         image_count=image_count, duration_ms=duration_ms, succeeded=error is None,
-        error=str(error)[:500] if error is not None else None,
+        error=_redact(str(error), config.api_key)[:500] if error is not None else None,
     ))
     db.commit()
     credentials_service.mark_used(config, db)
 
     if error is not None:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY,
-                            detail=f"LLM request failed: {error}") from error
+                            detail=f"LLM request failed: {_redact(str(error), config.api_key)}") from error
     return answer

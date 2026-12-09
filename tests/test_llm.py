@@ -197,6 +197,19 @@ def test_a_failed_call_is_logged_and_becomes_a_502(ctx):
     assert (row.succeeded, row.error, row.key_source, row.input_tokens) == (False, "rate limited", "instance", 50)
 
 
+def test_a_key_the_provider_echoes_is_not_shown_or_logged(ctx):
+    def rejecting(kwargs):
+        raise RuntimeError(f"Incorrect API key provided: {kwargs['api_key']}")
+
+    ctx["monkeypatch"].setattr(llm, "_send", rejecting)
+    with pytest.raises(HTTPException) as failed:
+        ctx["call"]("solo")
+
+    assert "sk-instance" not in failed.value.detail and "***" in failed.value.detail
+    [row] = _calls(ctx)
+    assert "sk-instance" not in row.error
+
+
 def test_a_model_without_a_price_is_logged_without_a_cost(ctx):
     session = ctx["Session"]()
     session.query(Credentials).filter_by(username="bob").one().model = "hosted_vllm/our-own-model"
