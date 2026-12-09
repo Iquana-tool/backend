@@ -146,8 +146,27 @@ def _send(kwargs: dict[str, Any]) -> tuple[Any, Any]:
     except ImportError as exc:  # pragma: no cover - depends on optional install
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                             detail="LLM features need the 'litellm' and 'instructor' packages.") from exc
-    client = instructor.from_litellm(litellm.completion)
+    mode = instructor.Mode.JSON_SCHEMA if kwargs.pop("_mode", "tools") == "json_schema" else instructor.Mode.TOOLS
+    client = instructor.from_litellm(litellm.completion, mode=mode)
     return client.chat.completions.create_with_completion(**kwargs)
+
+
+#: Models that refused function tools in this process (e.g. OpenAI reasoning models on
+#: chat completions); they get the answer as a JSON schema instead.
+_TOOLS_REFUSED: set[str] = set()
+
+
+def _mode_for(model: str) -> str:
+    """How to ask for structured output. OpenAI and Azure support a JSON schema for every
+    current model, reasoning models included, which do not accept function tools."""
+    if model in _TOOLS_REFUSED or model.split("/", 1)[0] in {"openai", "azure"}:
+        return "json_schema"
+    return "tools"
+
+
+def _tools_refused(exc: Exception) -> bool:
+    message = str(exc).lower()
+    return "tool" in message and any(word in message for word in ("not supported", "unsupported", "does not support"))
 
 
 def _tokens(usage: Any) -> tuple[int | None, int | None]:
@@ -230,7 +249,14 @@ def structured(config: LlmConfig, db: Session, *, username: str | None, feature:
     usage = None
     answer = None
     try:
-        answer, completion = _send(kwargs)
+        mode = _mode_for(model_id)
+        try:
+            answer, completion = _send({**kwargs, "_mode": mode})
+        except Exception as exc:  # noqa: BLE001 - retried once without tools
+            if mode != "tools" or not _tools_refused(exc):
+                raise
+            _TOOLS_REFUSED.add(model_id)
+            answer, completion = _send({**kwargs, "_mode": "json_schema"})
         usage = getattr(completion, "usage", None)
     except HTTPException:
         raise

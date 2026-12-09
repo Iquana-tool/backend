@@ -210,6 +210,24 @@ def test_a_key_the_provider_echoes_is_not_shown_or_logged(ctx):
     assert "sk-instance" not in row.error
 
 
+def test_openai_models_get_a_json_schema_and_others_fall_back_when_tools_are_refused(ctx):
+    assert llm._mode_for("openai/gpt-5.6-luna") == "json_schema"
+    modes = []
+
+    def refusing_tools(kwargs):
+        modes.append(kwargs["_mode"])
+        if kwargs["_mode"] == "tools":
+            raise RuntimeError("Function tools with reasoning_effort are not supported for this model")
+        return Answer(text="ok"), SimpleNamespace(usage=None)
+
+    ctx["monkeypatch"].setattr(llm, "_send", refusing_tools)
+    ctx["monkeypatch"].setattr(llm, "_TOOLS_REFUSED", set())
+    assert ctx["call"]("bob", ctx["ids"]["reef"]).text == "ok"  # anthropic/... starts with tools
+    assert modes == ["tools", "json_schema"]
+    ctx["call"]("bob", ctx["ids"]["reef"])
+    assert modes[-1] == "json_schema"  # remembered: no second refusal
+
+
 def test_a_model_without_a_price_is_logged_without_a_cost(ctx):
     session = ctx["Session"]()
     session.query(Credentials).filter_by(username="bob").one().model = "hosted_vllm/our-own-model"
