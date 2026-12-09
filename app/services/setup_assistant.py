@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import io
 import os
+import time
 from collections import Counter
 from logging import getLogger
 
@@ -322,14 +323,25 @@ def _calibrations(db: Session, dataset_id: int, metric_keys: set[str]) -> list[C
     return needs
 
 
+#: Listing the catalog reads every model's metadata from MLflow (seconds). A chat asks for it
+#: on every turn, while models change rarely, so it is kept for a while per dataset.
+CATALOG_TTL_SECONDS = 120
+_catalog_cache: dict[int, tuple[float, list]] = {}
+
+
 def _model_catalog(db: Session, dataset_id: int):
     from app.services.inference.planning import model_catalog  # noqa: PLC0415 (heavy, talks to MLflow)
 
+    cached = _catalog_cache.get(dataset_id)
+    if cached is not None and time.monotonic() - cached[0] < CATALOG_TTL_SECONDS:
+        return cached[1]
     try:
-        return model_catalog(db, dataset_id).models
+        models = model_catalog(db, dataset_id).models
     except Exception:  # noqa: BLE001 - no models is a valid answer when MLflow is away
         logger.exception("Could not read the model catalog for the setup assistant.")
         return []
+    _catalog_cache[dataset_id] = (time.monotonic(), models)
+    return models
 
 
 def model_proposals(labels: list[str], options) -> list[ModelProposal]:
