@@ -10,7 +10,7 @@ survives a future role that only does one of them.
 """
 from logging import getLogger
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -22,6 +22,7 @@ from app.schemas.account_invites import AccountInviteCreate
 from app.schemas.auth_user import AuthenticatedUser
 from app.schemas.permissions import GlobalRole, Permission
 from app.schemas.review import AdminUserCreate, GlobalRoleUpdate, SettingsUpdate
+from app.services import llm_usage
 from app.services import settings as settings_service
 from app.services.ai_services import ai_config
 from app.services.auth import get_password_hash
@@ -231,6 +232,16 @@ def _ai_service_values(specs, db: Session) -> dict[str, str | None]:
         return {}
     resolved = settings_service.get_many(*keys, db=db)
     return {settings_service.BY_KEY[key].env_var: resolved[key] for key in keys}
+
+
+@router.get("/llm-usage")
+def instance_llm_usage(
+        days: int = Query(30, ge=1, le=llm_usage.MAX_DAYS),
+        db: Session = Depends(get_session),
+        user: AuthenticatedUser = Depends(require_global(Permission.SYSTEM_MANAGE_SETTINGS)),
+):
+    """The calls paid with the instance's key, per account. Personal and organisation keys are not shown."""
+    return {"success": True, "usage": llm_usage.for_instance(db, days)}
 
 
 @router.get("/settings")
