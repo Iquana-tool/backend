@@ -156,6 +156,7 @@ def test_a_call_sends_the_system_prompt_and_logs_who_paid_and_what_it_cost(ctx):
     sent = ctx["sent"][0]
     assert sent["api_key"] == "sk-bob"
     assert sent["messages"][0] == {"role": "system", "content": "Answer briefly."}
+    assert "temperature" not in sent  # reasoning models refuse anything but their default
     [row] = _calls(ctx)
     assert (row.username, row.dataset_id, row.organization_id) == ("bob", ctx["ids"]["reef"], ctx["ids"]["lab"])
     assert (row.feature, row.key_source, row.model) == ("test.ask", "personal", "anthropic/claude-sonnet-4-5")

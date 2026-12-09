@@ -213,7 +213,7 @@ def _store_prompt(db: Session, prompt: Prompt, response_schema: str | None) -> s
 def structured(config: LlmConfig, db: Session, *, username: str | None, feature: str,
                prompt: Prompt, response_model: type[T], messages: list[dict],
                dataset_id: int | None = None, model: str | None = None,
-               temperature: float = 0.2, max_retries: int = 2,
+               temperature: float | None = None, max_retries: int = 2,
                context: dict[str, Any] | None = None) -> T:
     """Ask for an answer that validates as `response_model`, and log the call.
 
@@ -237,8 +237,13 @@ def structured(config: LlmConfig, db: Session, *, username: str | None, feature:
         messages=[{"role": "system", "content": prompt.system}, *messages],
         api_key=config.api_key,
         max_retries=max_retries,
-        temperature=temperature,
+        # LiteLLM leaves out parameters a known model does not take.
+        drop_params=True,
     )
+    # Only when a feature asks for one: reasoning models (e.g. OpenAI's gpt-5 family)
+    # refuse any temperature but their default.
+    if temperature is not None:
+        kwargs["temperature"] = temperature
     if config.api_base:
         kwargs["api_base"] = config.api_base
     if context is not None:
