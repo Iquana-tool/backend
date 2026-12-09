@@ -2,6 +2,7 @@ import base64
 import hashlib
 import io
 import os
+import time
 import tempfile
 from logging import getLogger
 from pathlib import Path
@@ -164,7 +165,14 @@ def _write_tiff_preview_cache(
         preview: bytes,
 ) -> Path:
     cache_path, prefix = _preview_cache_path(source_path, thumbnail_path)
-    _atomic_write(cache_path, preview)
+    try:
+        _atomic_write(cache_path, preview)
+    except PermissionError:
+        # Windows refuses to replace a file another request is reading. The cache name is
+        # derived from the source file's identity, so a file already there holds this very
+        # preview, written by a concurrent request: use it.
+        if not cache_path.is_file():
+            raise
     for old_cache in cache_path.parent.glob(f"{prefix}*.png"):
         if old_cache != cache_path:
             try:
@@ -286,10 +294,17 @@ def tiff_preview_bytes(
     preview_path = tiff_preview_file(file_path, thumbnail_path)
     if preview_path is None:
         return None
-    try:
-        return preview_path.read_bytes()
-    except OSError as exc:
-        raise TIFFPreviewError("Could not read the cached TIFF preview.") from exc
+    # On Windows a read fails for a moment while another request replaces the file
+    # (PermissionError); the replacement holds the same preview, so try again briefly.
+    for attempt in range(5):
+        try:
+            return preview_path.read_bytes()
+        except PermissionError as exc:
+            if attempt == 4:
+                raise TIFFPreviewError("Could not read the cached TIFF preview.") from exc
+            time.sleep(0.02 * (attempt + 1))
+        except OSError as exc:
+            raise TIFFPreviewError("Could not read the cached TIFF preview.") from exc
 
 
 def _validate_tiff_upload_file(file_object, filename: str) -> None:
@@ -487,6 +502,11 @@ def _resolve_unique_storage_filename(
             counter += 1
             candidate_name = f"{stem}_{counter}{suffix}"
             continue
+        # Only a placeholder is needed. Close it before anything else: Windows refuses to
+        # delete a file that is still open (WinError 32), so the release below would fail
+        # whenever the thumbnail name is taken. Closed exactly once -- a second close could
+        # hit a descriptor another thread has been handed in the meantime.
+        os.close(file_fd)
 
         thumb_reserved = False
         try:
@@ -499,6 +519,9 @@ def _resolve_unique_storage_filename(
                     )
                     thumb_reserved = True
                 except FileExistsError:
+                    # Thumbnails share one folder across datasets, so another dataset's
+                    # image of the same name takes this one: release the image and try
+                    # the next name.
                     candidate_file_path.unlink(missing_ok=True)
                     counter += 1
                     candidate_name = f"{stem}_{counter}{suffix}"
@@ -515,11 +538,6 @@ def _resolve_unique_storage_filename(
             if thumb_reserved and candidate_file_path != candidate_thumb_path:
                 candidate_thumb_path.unlink(missing_ok=True)
             raise
-        finally:
-            try:
-                os.close(file_fd)
-            except OSError:
-                pass
 
 
 async def process_and_save_image(

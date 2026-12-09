@@ -229,6 +229,19 @@ def test_openai_models_get_a_json_schema_and_others_fall_back_when_tools_are_ref
     assert modes[-1] == "json_schema"  # remembered: no second refusal
 
 
+def test_a_refusal_by_the_providers_safety_filter_says_so_plainly(ctx):
+    def refusing(_kwargs):
+        raise RuntimeError("litellm.BadRequestError: OpenAIException - Your request was flagged by our safety system.")
+
+    ctx["monkeypatch"].setattr(llm, "_send", refusing)
+    with pytest.raises(HTTPException) as refused:
+        ctx["call"]("solo")
+
+    assert refused.value.status_code == 422 and refused.value.detail == llm.REFUSED_MESSAGE
+    [row] = _calls(ctx)
+    assert row.succeeded is False and "safety system" in row.error
+
+
 def test_a_model_without_a_price_is_logged_without_a_cost(ctx):
     session = ctx["Session"]()
     session.query(Credentials).filter_by(username="bob").one().model = "hosted_vllm/our-own-model"
