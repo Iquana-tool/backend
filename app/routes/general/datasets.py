@@ -6,7 +6,7 @@ from logging import getLogger
 from typing import Literal
 
 import pandas as pd
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, UploadFile
 from iquana_toolbox.quantification import list_metrics
 from iquana_toolbox.schemas.database.quantification_profile import QuantificationProfile
 from iquana_toolbox.schemas.user import User
@@ -18,6 +18,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse, Response, StreamingResponse
 
 from app.database import get_session
+from app.database.datasets import MAX_DESCRIPTION
 from app.database.images import Images
 from app.exceptions import (
     DatasetArchiveExportError,
@@ -176,11 +177,16 @@ def _compute_tiers(db: Session, dataset_id: int, tiers: set[str]) -> None:
         compute_relational_metrics_for_dataset(db, dataset_id, only_stale=True)
 
 
+class DatasetDescription(BaseModel):
+    description: str = Field("", max_length=MAX_DESCRIPTION)
+
+
 @router.post("/create")
 async def create_dataset(name: str,
-                         description: str,
                          dataset_type: Literal["image", "scan", "DICOM"],
+                         description: str = Query("", max_length=MAX_DESCRIPTION),
                          organization_id: int | None = None,
+                         body: DatasetDescription | None = Body(None),
                          db: Session = Depends(get_session),
                          current_user: AuthenticatedUser = Depends(
                              require_global(Permission.DATASET_CREATE))):
@@ -188,7 +194,9 @@ async def create_dataset(name: str,
 
     Args:
         name (str): The name of the dataset.
-        description (str): A brief description of the dataset.
+        description (str): What the data is, where it comes from and what it is for.
+            A long description goes in the JSON body instead (``{"description": ...}``),
+            which wins over the query parameter.
         dataset_type (Literal["image", "scan", "DICOM"]): The type of dataset.
         organization_id (int | None): Organisation the dataset belongs to. Defaults to
             the caller's only organisation, else their default one; see
@@ -200,7 +208,7 @@ async def create_dataset(name: str,
     """
     dataset = await datasets_db.create_new_dataset(
         name=name,
-        description=description,
+        description=body.description if body is not None else description,
         owner_username=current_user.username,
         db=db,
         organization_id=organizations_db.organization_for_new_dataset(current_user, organization_id, db),

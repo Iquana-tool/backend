@@ -430,7 +430,7 @@ class ArchiveAnnotation(StrictArchiveModel):
 class ArchiveDatasetInfo(StrictArchiveModel):
     """Dataset identity and provenance."""
     name: str = Field(..., min_length=1, max_length=50, description="Dataset display name.")
-    description: Optional[str] = Field(default=None, max_length=255, description="Dataset description.")
+    description: Optional[str] = Field(default=None, max_length=4000, description="Dataset description.")
     dataset_type: Literal["image"] = Field(default="image", description="v1 supports image datasets only.")
     created_by: Optional[str] = Field(default=None, description="Source creator username (export provenance only).")
 
