@@ -63,8 +63,14 @@ async def create_new_dataset(
                 "message": f"Dataset with name '{name.strip()}' already exists.",
                 "error": "Duplicate dataset name"}
 
+    # A folder left behind by a deleted dataset of the same name (a file was locked when it
+    # was removed) must not be reused: its files would make every upload collide and be
+    # renamed, so metadata naming the original files would match nothing.
     dataset_path = os.path.join(DATASETS_DIR, name.strip())
-    # Use exist_ok=True to avoid FileExistsError if directory already exists
+    suffix = 2
+    while os.path.isdir(dataset_path) and os.listdir(dataset_path):
+        dataset_path = os.path.join(DATASETS_DIR, f"{name.strip()} ({suffix})")
+        suffix += 1
     os.makedirs(dataset_path, exist_ok=True)
 
     new_dataset = Datasets(
@@ -181,8 +187,13 @@ async def delete_dataset(
     # Delete the dataset
     db.delete(dataset)
     db.commit()
-    # Delete disk directory, removes all image files.
-    shutil.rmtree(dataset_folder, ignore_errors=True)
+    # Delete disk directory, removes all image files. A file another process holds open
+    # (Windows refuses to delete it) is logged, not silently left behind.
+    left_behind: list[str] = []
+    shutil.rmtree(dataset_folder, onexc=lambda _func, path, _exc: left_behind.append(path))
+    if left_behind:
+        logger.warning("Deleting dataset %s left %d file(s) in %s, e.g. %s", dataset_id, len(left_behind),
+                       dataset_folder, left_behind[:3])
 
 
 async def get_image_and_mask_ids_of_dataset(

@@ -669,3 +669,28 @@ def test_a_semicolon_file_with_a_spelled_out_file_column_is_read(ctx):
     result = metadata_csv.import_csv(db, ctx["dataset_id"], content, dry_run=True)
 
     assert result["matched"] == 2
+
+
+def test_an_upload_renamed_for_a_name_clash_matches_its_original_name(ctx):
+    db = ctx["db"]
+    db.add(Images(dataset_id=ctx["dataset_id"], file_name="frag_T0_1.JPG", file_path="p1", thumbnail_file_path="t1",
+                  width=1, height=1, color_mode="RGB"))
+    db.commit()
+
+    result = metadata_csv.import_csv(db, ctx["dataset_id"], _csv("file_name,colony", "frag_T0.JPG,C1"), dry_run=True)
+
+    assert result["matched"] == 1 and result["unmatched"] == []
+
+
+def test_the_original_name_does_not_win_over_an_exact_one(ctx):
+    db = ctx["db"]
+    # img_0.png exists exactly; img_0_1.png must not take its rows.
+    db.add(Images(dataset_id=ctx["dataset_id"], file_name="img_0_1.png", file_path="p2", thumbnail_file_path="t2",
+                  width=1, height=1, color_mode="RGB"))
+    db.commit()
+
+    result = metadata_csv.import_csv(db, ctx["dataset_id"], _csv("file_name,site", "img_0.png,reef"), dry_run=False)
+
+    assert result["matched"] == 1
+    image = db.query(Images).filter_by(dataset_id=ctx["dataset_id"], file_name="img_0.png").one()
+    assert meta.get_metadata(db, image.id) == {"site": "reef"}
