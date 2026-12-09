@@ -44,11 +44,13 @@ from app.schemas.annotation_plan import PlanDraft
 from app.schemas.auth_user import AuthenticatedUser
 from app.schemas.label_space import DraftLabel
 from app.schemas.setup_assistant import (
+    AppliedState,
     ApplyResult,
     AssistantState,
     AssistantTurn,
     CalibrationNeed,
     ChatMessage,
+    ChecklistItem,
     ModelProposal,
     ProposalView,
     SetupProposal,
@@ -88,6 +90,10 @@ How to talk:
 - The user may correct anything at any time. Then return the corrected `plan` and/or
   `description` in full.
 - Do not explain the measurement grammar to the user; use plain words.
+- In this chat the user can attach: more images or OCT volumes (they go into the dataset),
+  a metadata CSV (one row per image), and plain-text documents (.txt, .md), whose text you
+  then receive. Ask only for those. For anything else (PDFs, spreadsheets other than CSV,
+  calibration cards), ask the user to type or paste what matters.
 
 The description:
 - Keep `description` as the dataset's description: what the data is, where it comes from,
@@ -382,11 +388,56 @@ def _metadata_keys(db: Session, dataset_id: int) -> set[str]:
     return {key for (key,) in db.query(DatasetMetadataKeys.key).filter_by(dataset_id=dataset_id).all()}
 
 
+def _applied(db: Session, dataset: Datasets, proposal: SetupProposal, checks) -> AppliedState:
+    """What of the proposal the dataset has: compared with the dataset, not with a log."""
+    from app.database.derived_metrics import DerivedMetrics  # noqa: PLC0415
+    from app.database.quantification_profiles import QuantificationProfiles  # noqa: PLC0415
+    from app.services.database_access import scene_graph as graph_db  # noqa: PLC0415
+
+    state = AppliedState(description=bool(proposal.description.strip())
+                         and (dataset.description or "").strip() == proposal.description.strip())
+    plan = proposal.plan
+    if plan is None:
+        return state
+    labels = {label.name.strip().lower(): label.id for label in db.query(Labels).filter_by(dataset_id=dataset.id)}
+    attributes = {definition.name.strip().lower(): {label.id for label in definition.labels or []}
+                  for definition in graph_db.list_attributes(db, dataset.id)}
+
+    def has(items: list[DraftLabel]) -> bool:
+        for item in items:
+            label_id = labels.get(item.name.strip().lower())
+            if label_id is None:
+                return False
+            for attribute in item.attributes:
+                scope = attributes.get(attribute.name.strip().lower())
+                if scope is None or (scope and label_id not in scope):
+                    return False
+            if not has(item.children):
+                return False
+        return True
+
+    state.labels = has(plan.labels)
+    profile = (db.query(QuantificationProfiles)
+               .filter(QuantificationProfiles.dataset_id == dataset.id, QuantificationProfiles.is_default.is_(True))
+               .first())
+    metric_keys = {entry.get("metric_key") for entry in (profile.entries or [])} if profile else set()
+    derived_keys = {key for (key,) in db.query(DerivedMetrics.key).filter_by(dataset_id=dataset.id).all()}
+    state.measurements = [
+        check.status != "not_supported"
+        and set(check.compiled.metrics) <= metric_keys
+        and {definition.key for definition in check.compiled.derived} <= derived_keys
+        and (bool(check.compiled.metrics) or bool(check.compiled.derived) or state.labels)
+        for check in checks]
+    return state
+
+
 def view(db: Session, dataset: Datasets, proposal: SetupProposal, *, with_models: bool = True) -> ProposalView:
     result = ProposalView(description=proposal.description, plan=proposal.plan)
+    result.applied = _applied(db, dataset, proposal, [])
     if proposal.plan is None:
         return result
     result.checks = annotation_plan.check(proposal.plan, _metadata_keys(db, dataset.id))
+    result.applied = _applied(db, dataset, proposal, result.checks)
     metrics = {key for check in result.checks if check.status != "not_supported" for key in check.compiled.metrics}
     result.calibrations = _calibrations(db, dataset.id, metrics)
     if with_models:
@@ -394,13 +445,69 @@ def view(db: Session, dataset: Datasets, proposal: SetupProposal, *, with_models
     return result
 
 
+def checklist(db: Session, dataset: Datasets, view_: ProposalView) -> list[ChecklistItem]:
+    """How far the setup is, part by part, from the dataset itself (like the wizard's rail)."""
+    from app.database.dataset_members import DatasetMembers  # noqa: PLC0415
+    from app.database.dataset_model_routing_configs import DatasetModelRoutingConfigs  # noqa: PLC0415
+
+    images = db.query(func.count(Images.id)).filter_by(dataset_id=dataset.id).scalar() or 0
+    stacks = db.query(func.count(Stacks.id)).filter_by(dataset_id=dataset.id).scalar() or 0
+    keys = len(_metadata_keys(db, dataset.id))
+    labels = db.query(func.count(Labels.id)).filter_by(dataset_id=dataset.id).scalar() or 0
+    items = [
+        ChecklistItem(id="images", title="Images", status="done" if images or stacks else "todo",
+                      detail=f"{images} image(s)" + (f", {stacks} volume(s)" if stacks else "")),
+        ChecklistItem(id="metadata", title="Image metadata", status="done" if keys else "optional",
+                      detail=f"{keys} column(s)" if keys else "None yet"),
+        ChecklistItem(id="annotations", title="Existing annotations", status="unavailable",
+                      detail="Import not available yet (#60)"),
+        ChecklistItem(id="description", title="Description",
+                      status="done" if (dataset.description or "").strip() else "todo",
+                      detail="Applied" if view_.applied.description else
+                      ("Proposed, not applied" if view_.description else "")),
+        ChecklistItem(id="labels", title="Label space", status=(
+            "done" if labels and (view_.plan is None or view_.applied.labels) else "partial" if labels else "todo"),
+            detail=f"{labels} label(s)" + (" · proposal not applied" if view_.plan and not view_.applied.labels else "")),
+    ]
+    if view_.plan is None:
+        items.append(ChecklistItem(id="measurements", title="Measurements", status="todo", detail="Not proposed yet"))
+    else:
+        wanted = [index for index, (m, c) in enumerate(zip(view_.plan.measurements, view_.checks))
+                  if m.requested and c.status != "not_supported"]
+        done = sum(1 for index in wanted if view_.applied.measurements[index])
+        items.append(ChecklistItem(
+            id="measurements", title="Measurements",
+            status="done" if wanted and done == len(wanted) else "partial" if done else "todo",
+            detail=f"{done} of {len(wanted)} applied"))
+    if view_.plan is not None and not view_.calibrations:
+        items.append(ChecklistItem(id="calibrations", title="Calibrations", status="done", detail="None needed"))
+    elif view_.calibrations:
+        complete = all(need.total and need.done == need.total for need in view_.calibrations)
+        started = any(need.done for need in view_.calibrations)
+        items.append(ChecklistItem(
+            id="calibrations", title="Calibrations",
+            status="done" if complete else "partial" if started else "todo",
+            detail=", ".join(f"{need.label} {need.done}/{need.total}" for need in view_.calibrations)))
+    else:
+        items.append(ChecklistItem(id="calibrations", title="Calibrations", status="todo", detail="Follow the measurements"))
+    routing = db.query(DatasetModelRoutingConfigs).filter_by(dataset_id=dataset.id).first()
+    bindings = len(routing.bindings or []) if routing else 0
+    items.append(ChecklistItem(id="models", title="Models", status="done" if bindings else "optional",
+                               detail=f"{bindings} label(s) bound" if bindings else "Set up in Model orchestration"))
+    members = db.query(func.count(DatasetMembers.username)).filter_by(dataset_id=dataset.id).scalar() or 0
+    items.append(ChecklistItem(id="access", title="Access & roles", status="done" if members > 1 else "optional",
+                               detail=f"{members} member(s)"))
+    return items
+
+
 def state(db: Session, dataset: Datasets, enabled: bool, reason: str | None) -> AssistantState:
     messages = [ChatMessage(id=m.id, role=m.role, content=m.content, created_at=m.created_at,
                             created_by=m.created_by, suggestions=m.suggestions or [],
                             wants_image=bool(m.wants_image), image_ids=m.image_ids or [])
                 for m in _messages(db, dataset.id)]
+    proposal = view(db, dataset, current_proposal(db, dataset))
     return AssistantState(enabled=enabled, reason=reason, images_allowed=bool(dataset.llm_images_allowed),
-                          messages=messages, proposal=view(db, dataset, current_proposal(db, dataset)))
+                          messages=messages, proposal=proposal, checklist=checklist(db, dataset, proposal))
 
 
 # -- Applying ----------------------------------------------------------------------

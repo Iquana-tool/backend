@@ -59,6 +59,18 @@ class ModelProposal(BaseModel):
     reason: str
 
 
+class AppliedState(BaseModel):
+    """Which parts of the proposal the dataset already has, compared with the dataset itself.
+
+    A part the assistant changes after it was applied no longer matches, so it reads as
+    not applied again.
+    """
+    description: bool = False
+    labels: bool = False
+    #: One per measurement, in the plan's order.
+    measurements: list[bool] = Field(default_factory=list)
+
+
 class ProposalView(BaseModel):
     """The proposal with everything code adds to it."""
     description: str = ""
@@ -66,6 +78,16 @@ class ProposalView(BaseModel):
     checks: list[MeasurementCheck] = Field(default_factory=list)
     calibrations: list[CalibrationNeed] = Field(default_factory=list)
     models: list[ModelProposal] = Field(default_factory=list)
+    applied: AppliedState = Field(default_factory=AppliedState)
+
+
+class ChecklistItem(BaseModel):
+    """One part of setting a dataset up, and how far it is."""
+    id: str
+    title: str
+    #: ``done``, ``partial``, ``todo``, ``optional`` (may stay empty) or ``unavailable``.
+    status: Literal["done", "partial", "todo", "optional", "unavailable"]
+    detail: str = ""
 
 
 class ChatMessage(BaseModel):
@@ -87,6 +109,7 @@ class AssistantState(BaseModel):
     images_allowed: bool = False
     messages: list[ChatMessage]
     proposal: ProposalView
+    checklist: list[ChecklistItem] = Field(default_factory=list)
 
 
 class SendMessage(BaseModel):

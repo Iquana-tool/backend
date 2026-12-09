@@ -232,3 +232,35 @@ def test_model_proposals_prefer_a_model_that_knows_the_label():
                                input_contract=SimpleNamespace(conditioning=SimpleNamespace(kind="none")))]
     proposals = setup_assistant.model_proposals(["cell", "Nucleus"], options)
     assert [(p.label, p.tier) for p in proposals] == [("cell", "ready"), ("Nucleus", "manual")]
+
+
+def test_applied_parts_read_as_applied_until_the_assistant_changes_them(ctx):
+    _post(ctx)
+    ctx.answers.append({"reply": "Proposal.", "plan": PLAN, "description": "Coral fragments under heat stress."})
+    before = _post(ctx, "Heat stress study.").json()
+    assert before["proposal"]["applied"] == {"description": False, "labels": False,
+                                             "measurements": [False, False, False]}
+    by_id = {item["id"]: item for item in before["checklist"]}
+    assert by_id["images"]["status"] == "done" and by_id["metadata"]["status"] == "done"
+    assert by_id["measurements"]["detail"] == "0 of 2 applied"
+    assert by_id["annotations"]["status"] == "unavailable"
+
+    ctx.http("ann").post(f"/datasets/{ctx.id}/assistant/apply",
+                         json={"sections": ["description", "labels", "measurements"]})
+    after = ctx.http("ann").get(f"/datasets/{ctx.id}/assistant").json()
+    assert after["proposal"]["applied"] == {"description": True, "labels": True,
+                                            "measurements": [True, True, False]}
+    by_id = {item["id"]: item for item in after["checklist"]}
+    assert (by_id["description"]["status"], by_id["labels"]["status"], by_id["measurements"]["status"]) == \
+        ("done", "done", "done")
+    assert by_id["calibrations"]["status"] == "todo"  # area needs a scale; no image has one
+
+    # The assistant changes the description: it is no longer the applied one.
+    ctx.answers.append({"reply": "Updated.", "description": "Coral fragments, four tanks."})
+    changed = _post(ctx, "There were four tanks.").json()
+    assert changed["proposal"]["applied"]["description"] is False
+    assert changed["proposal"]["applied"]["labels"] is True
+
+
+def test_the_prompt_says_which_files_the_user_can_attach():
+    assert "metadata CSV" in setup_assistant._SYSTEM_PROMPT and ".txt" in setup_assistant._SYSTEM_PROMPT
