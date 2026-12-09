@@ -114,7 +114,8 @@ class AssistantState(BaseModel):
 
 class SendMessage(BaseModel):
     #: Empty to let the assistant start the conversation.
-    content: str = Field("", max_length=4000)
+    #: Up to 20000 characters: attached text documents arrive inside the message.
+    content: str = Field("", max_length=20000)
     #: Send one or two of the dataset's images with this message (needs the dataset's opt-in).
     share_images: bool = False
 
