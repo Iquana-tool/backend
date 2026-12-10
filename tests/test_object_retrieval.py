@@ -429,3 +429,46 @@ def test_the_image_match_route(http, ctx):  # noqa: F811
                                 json={"where": [{"image_status": "annotate", "op": "eq", "value": "in_progress"}]})
     assert response.status_code == 200, response.text
     assert response.json()["image_ids"] == [ctx["image_id"]]
+
+
+# --------------------------------------------------------------------------- #
+# Sorting the grid with the review queue's methods
+# --------------------------------------------------------------------------- #
+def _order(db, world, **sort):
+    from app.services.object_sort import ObjectSort
+    page = query_page(db, world["dataset"].id, ObjectQuery(label_ids=[world["fragment"].id]), 10, 0,
+                      ObjectSort(**sort))
+    return [item["id"] for item in page["items"]]
+
+
+def test_fragments_sort_by_a_measurement(db, world, corals):
+    biggest_first = _order(db, world, method="measurement", metric="area", direction="descending")
+    assert biggest_first == [corals["many"].id, corals["few"].id, corals["bare"].id]
+    assert _order(db, world, method="measurement", metric="area", direction="ascending") == biggest_first[::-1]
+
+
+def test_fragments_sort_by_a_derived_measurement(db, world, corals):
+    derived_db.create(db, world["dataset"].id, _density(world), ANN)
+    db.commit()
+    assert _order(db, world, method="measurement", metric="polyp_density", direction="descending")[:2] == \
+        [corals["few"].id, corals["many"].id]
+
+
+def test_the_review_queue_methods_sort_the_grid(db, world, corals):
+    corals["few"].confidence_score = 0.3
+    corals["many"].confidence_score = 0.6
+    db.commit()
+    assert _order(db, world, method="confidence", direction="ascending") == \
+        [corals["few"].id, corals["many"].id, corals["bare"].id]
+
+
+def test_an_unknown_sort_is_refused(db, world, corals):
+    with pytest.raises(InvalidSceneGraphError, match="Unknown sorting method"):
+        _order(db, world, method="vibes")
+    with pytest.raises(InvalidSceneGraphError, match="needs a metric"):
+        _order(db, world, method="measurement")
+
+
+def test_sort_options_list_the_review_methods(http, ctx):  # noqa: F811
+    keys = [o["key"] for o in http("ann").get(f"/scene-graph/dataset/{ctx['dataset_id']}/objects/sort-options").json()["options"]]
+    assert keys[:2] == ["as_listed", "measurement"] and {"hierarchy", "confidence", "uncertainty"} <= set(keys)

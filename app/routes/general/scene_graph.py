@@ -37,6 +37,8 @@ from app.services.label_to_attribute import convert_labels_to_attribute
 from app.services import llm, object_query_llm
 from app.services.object_query import ObjectQuery, match_images, query_page, run_query
 from app.services.object_query_llm import TranslateRequest, TranslateResponse
+from app.services.object_sort import ObjectSort
+from app.services import object_sort
 from app.services.permissions import ensure_permission, require
 
 router = APIRouter(prefix="/scene-graph", tags=["scene graph"])
@@ -519,8 +521,19 @@ async def query_objects(
 
 class ObjectPageRequest(BaseModel):
     query: ObjectQuery = Field(default_factory=ObjectQuery)
+    sort: ObjectSort = Field(default_factory=ObjectSort)
     limit: int = Field(default=60, ge=1, le=500)
     offset: int = Field(default=0, ge=0)
+
+
+@router.get("/dataset/{dataset_id}/objects/sort-options")
+async def object_sort_options(
+        dataset_id: int,
+        user: AuthenticatedUser = Depends(require(Permission.ANNOTATION_READ)),
+):
+    """How the object grid can be ordered: by image, by a measurement, or by the review
+    queue's methods for objects (hierarchy, confidence, uncertainty...)."""
+    return {"success": True, "options": object_sort.options()}
 
 
 @router.post("/dataset/{dataset_id}/objects/page")
@@ -539,7 +552,7 @@ async def query_objects_page(
     ``units``, ``attr_*``, ``meta_*``, ``rel_*``, derived metrics).
     """
     with _graph_errors(db):
-        page = query_page(db, dataset_id, body.query, body.limit, body.offset)
+        page = query_page(db, dataset_id, body.query, body.limit, body.offset, body.sort)
     return {"success": True, **page}
 
 

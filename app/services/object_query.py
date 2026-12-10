@@ -428,7 +428,7 @@ def matching_rows(db: Session, dataset_id: int, query: ObjectQuery,
     return rows if keep is None else [row for row in rows if row[0].id in keep]
 
 
-def _prepare(db: Session, dataset_id: int, query: ObjectQuery) -> dict:
+def _prepare(db: Session, dataset_id: int, query: ObjectQuery, sort_metric: str | None = None) -> dict:
     """Check the metric keys, bring the needed metric tiers up to date, decide the unit.
 
     Metric tiers that are computed lazily (appearance, contextual, relational) are
@@ -444,7 +444,9 @@ def _prepare(db: Session, dataset_id: int, query: ObjectQuery) -> dict:
     unknown = [key for key in [*query.metrics, *filtered] if key not in METRIC_REGISTRY]
     if unknown:
         raise InvalidSceneGraphError(f"Unknown metric(s): {', '.join(unknown)}.")
-    needed = {*query.metrics, *filtered}
+    needed = {*query.metrics, *filtered, *([sort_metric] if sort_metric in METRIC_REGISTRY else [])}
+    if sort_metric and sort_metric not in METRIC_REGISTRY:
+        needed |= derived_db.required_metric_keys(db, dataset_id)
     if any(c.derived for c in query.where):
         needed |= derived_db.required_metric_keys(db, dataset_id)
 
@@ -536,29 +538,35 @@ def _bbox(contour: Contours, width: int, height: int) -> list[float]:
     return [min(xs) * width, min(ys) * height, max(xs) * width, max(ys) * height]
 
 
-def query_page(db: Session, dataset_id: int, query: ObjectQuery, limit: int, offset: int) -> dict:
+def query_page(db: Session, dataset_id: int, query: ObjectQuery, limit: int, offset: int,
+               sort=None) -> dict:
     """One page of the matching objects, light enough to draw a grid of crops from.
 
     Only ids are fetched for every match, to count them and to count them per label;
     outlines and values are read for the page alone. ``label_counts`` ignore the
     query's own label filter, so a label chip can say how many objects choosing it
-    would show under the other filters.
+    would show under the other filters. ``sort`` (an ``object_sort.ObjectSort``) orders the
+    matches with the review queue's methods before the page is cut.
     """
+    from app.services import object_sort
     from app.services.database_access.datasets import _dataset_df_from_profile
 
-    status = _prepare(db, dataset_id, query)
+    sort = sort or object_sort.ObjectSort()
+    status = _prepare(db, dataset_id, query, sort.metric if sort.method == object_sort.MEASUREMENT else None)
     any_label = query.model_copy(update={"label_ids": []})
-    id_rows = _filtered(db, dataset_id, any_label, (Contours.id, Contours.label_id),
+    id_rows = _filtered(db, dataset_id, any_label, (Contours.id, Contours.label_id, Images.id),
                         status["display_physical"]).all()
     keep = _derived_keep(db, dataset_id, query, status)
     if keep is not None:
-        id_rows = [row for row in id_rows if row.id in keep]
+        id_rows = [row for row in id_rows if row[0] in keep]
 
     label_counts: dict[int, int] = {}
     for row in id_rows:
         label_counts[row.label_id] = label_counts.get(row.label_id, 0) + 1
     wanted = set(query.label_ids)
-    matched = [row.id for row in id_rows if not wanted or row.label_id in wanted]
+    matched = object_sort.sort_ids(
+        db, dataset_id, [(row[0], row[2]) for row in id_rows if not wanted or row.label_id in wanted],
+        sort, status, query.exclude_not_fully_annotated, query.exclude_unreviewed)
     page_ids = matched[offset:offset + limit]
 
     rows = []
