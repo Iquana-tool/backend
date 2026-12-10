@@ -122,43 +122,83 @@ def crop_dir(dataset_id: int) -> Path:
 def plan_crop(db: Session, contour_id: int, size: int = 256, pad: float = 0.15,
               colour: str | None = None, children: bool = True) -> CropJob:
     """Read what the crop of ``contour_id`` draws and work out its cache key."""
-    row = (
-        db.query(Contours, Images)
+    jobs = plan_crops(db, [contour_id], size=size, pad=pad,
+                      colours={contour_id: colour} if colour else None, children=children)
+    if contour_id not in jobs:
+        raise ObjectCropError(f"Object {contour_id} does not exist.")
+    return jobs[contour_id]
+
+
+def plan_crops(db: Session, contour_ids: list[int], size: int = 256, pad: float = 0.15,
+               colours: dict[int, str] | None = None, children: bool = True,
+               dataset_id: int | None = None) -> dict[int, CropJob]:
+    """:func:`plan_crop` for many objects in two queries. Ids that do not exist (or,
+    with ``dataset_id``, belong to another dataset) are left out."""
+    if not contour_ids:
+        return {}
+    sql = (
+        db.query(Contours.id, Contours.x, Contours.y, Contours.label_id, Images)
         .join(Masks, Masks.id == Contours.mask_id)
         .join(Images, Images.id == Masks.image_id)
-        .filter(Contours.id == contour_id)
-        .first()
+        .filter(Contours.id.in_(contour_ids))
     )
-    if row is None:
-        raise ObjectCropError(f"Object {contour_id} does not exist.")
-    contour, image = row
-    kids = []
-    if children:
-        kids = [
-            (list(x or []), list(y or []), label_colour(label_id))
-            for x, y, label_id in (
-                db.query(Contours.x, Contours.y, Contours.label_id)
-                .filter(Contours.parent_id == contour_id, Contours.temporary == False)  # noqa: E712
-                .order_by(Contours.id)
-            )
-        ]
-    colour = colour or label_colour(contour.label_id)
-    outline = (list(contour.x or []), list(contour.y or []))
-    try:
-        image_stamp = os.stat(image.file_path).st_mtime_ns
-    except OSError:
-        image_stamp = None
-    key = hashlib.sha1(json.dumps(
-        [CROP_STYLE_VERSION, outline, colour, kids, size, pad, image.file_path, image_stamp,
-         image.width, image.height],
-        separators=(",", ":"),
-    ).encode()).hexdigest()[:16]
-    return CropJob(
-        contour_id=contour.id, dataset_id=image.dataset_id, image_id=image.id,
-        image_path=image.file_path, thumbnail_path=image.thumbnail_file_path,
-        width=int(image.width or 0), height=int(image.height or 0),
-        outline=outline, colour=colour, children=kids, size=size, pad=pad, key=key,
-    )
+    if dataset_id is not None:
+        sql = sql.filter(Images.dataset_id == dataset_id)
+    rows = sql.all()
+    kids: dict[int, list] = {}
+    if children and rows:
+        for parent_id, x, y, label_id in (
+            db.query(Contours.parent_id, Contours.x, Contours.y, Contours.label_id)
+            .filter(Contours.parent_id.in_([row.id for row in rows]),
+                    Contours.temporary == False)  # noqa: E712
+            .order_by(Contours.id)
+        ):
+            kids.setdefault(parent_id, []).append((list(x or []), list(y or []), label_colour(label_id)))
+    stamps: dict[str, int | None] = {}
+    jobs = {}
+    for contour_id, x, y, label_id, image in rows:
+        if image.file_path not in stamps:
+            try:
+                stamps[image.file_path] = os.stat(image.file_path).st_mtime_ns
+            except OSError:
+                stamps[image.file_path] = None
+        colour = (colours or {}).get(contour_id) or label_colour(label_id)
+        outline = (list(x or []), list(y or []))
+        own_kids = kids.get(contour_id, [])
+        key = hashlib.sha1(json.dumps(
+            [CROP_STYLE_VERSION, outline, colour, own_kids, size, pad, image.file_path,
+             stamps[image.file_path], image.width, image.height],
+            separators=(",", ":"),
+        ).encode()).hexdigest()[:16]
+        jobs[contour_id] = CropJob(
+            contour_id=contour_id, dataset_id=image.dataset_id, image_id=image.id,
+            image_path=image.file_path, thumbnail_path=image.thumbnail_file_path,
+            width=int(image.width or 0), height=int(image.height or 0),
+            outline=outline, colour=colour, children=own_kids, size=size, pad=pad, key=key,
+        )
+    return jobs
+
+
+def render_many(jobs: list[CropJob], workers: int = 6):
+    """Render ``jobs`` in parallel, yielding ``(job, path or ObjectCropError)`` in the order
+    they finish, so a caller can stream each crop as soon as it exists.
+
+    Submitted in image order, so the workers share decoded images instead of each
+    decoding a different one.
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    def attempt(job):
+        try:
+            return render(job)
+        except ObjectCropError as exc:
+            return exc
+
+    ordered = sorted(jobs, key=lambda job: (job.image_id, job.contour_id))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(attempt, job): job for job in ordered}
+        for future in as_completed(futures):
+            yield futures[future], future.result()
 
 
 # --------------------------------------------------------------------------- #

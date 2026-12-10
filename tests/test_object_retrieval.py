@@ -336,3 +336,35 @@ def test_the_crop_route_needs_read_access(http, ctx):  # noqa: F811
     db.commit()
     db.close()
     assert http("stranger").get(f"/contours/{ctx['ann_contour']}/crop").status_code == 403
+
+
+def test_crops_stream_one_line_per_object(http, ctx):  # noqa: F811
+    import json
+    ids = [ctx["ann_contour"], ctx["curator_contour"], 99999]
+    response = http("ann").post(f"/scene-graph/dataset/{ctx['dataset_id']}/objects/crops",
+                                json={"ids": ids, "size": 64,
+                                      "colors": {str(ctx["ann_contour"]): "#000000"}})
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"].startswith("application/x-ndjson")
+    lines = [json.loads(line) for line in response.text.splitlines()]
+    by_id = {line["id"]: line for line in lines}
+    assert set(by_id) == set(ids)
+    assert by_id[99999]["error"]
+    assert by_id[ctx["ann_contour"]]["src"].startswith("data:image/webp;base64,")
+
+
+def test_crops_of_another_dataset_are_not_streamed(http, ctx):  # noqa: F811
+    response = http("ann").post("/scene-graph/dataset/99/objects/crops", json={"ids": [ctx["ann_contour"]]})
+    assert response.status_code in (403, 404)
+
+
+def test_render_many_reports_failures_without_stopping(db, pictured):
+    good = _add(db, pictured, cx=200, cy=200, half=20)
+    broken = object_crops.plan_crop(db, good.id)
+    broken.image_path = "/nowhere.png"
+    broken.thumbnail_path = None
+    broken.contour_id = -1
+    results = {job.contour_id: result for job, result in
+               object_crops.render_many([object_crops.plan_crop(db, good.id), broken])}
+    assert results[good.id].is_file()
+    assert isinstance(results[-1], object_crops.ObjectCropError)

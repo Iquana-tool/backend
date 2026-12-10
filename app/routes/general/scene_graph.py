@@ -541,6 +541,58 @@ async def query_objects_page(
     return {"success": True, **page}
 
 
+class ObjectCropsRequest(BaseModel):
+    ids: list[int] = Field(..., max_length=500)
+    size: int = Field(default=256, ge=32, le=768)
+    pad: float = Field(default=0.15, ge=0.0, le=2.0)
+    colors: dict[int, str] = Field(default_factory=dict,
+                                   description="Outline colour per object id; default: the label's.")
+    children: bool = True
+
+
+@router.post("/dataset/{dataset_id}/objects/crops")
+async def stream_object_crops(
+        dataset_id: int,
+        body: ObjectCropsRequest,
+        db: Session = Depends(get_session),
+        user: AuthenticatedUser = Depends(require(Permission.ANNOTATION_READ)),
+):
+    """The crops of many objects as one streamed response, each sent as soon as it exists.
+
+    Newline-delimited JSON, one line per object in the order they finish:
+    ``{"id", "src": "data:image/webp;base64,..."}`` or ``{"id", "error"}``. For a grid this
+    beats one request per crop: one access check, two queries for all of them, rendering
+    in parallel on the server, and no browser limit of six requests at a time. Objects of
+    other datasets come back as errors. Single crops: ``GET /contours/{id}/crop``.
+    """
+    import base64
+    import json
+
+    from app.services import object_crops
+
+    try:
+        colours = {cid: object_crops.normalise_colour(c) for cid, c in body.colors.items()}
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+    ids = list(dict.fromkeys(body.ids))
+    jobs = object_crops.plan_crops(db, ids, size=body.size, pad=body.pad, colours=colours,
+                                   children=body.children, dataset_id=dataset_id)
+    db.close()  # Rendering needs no database; do not hold a connection while streaming.
+
+    def lines():
+        for missing in (cid for cid in ids if cid not in jobs):
+            yield json.dumps({"id": missing, "error": "No such object in this dataset."}) + "\n"
+        for job, result in object_crops.render_many(list(jobs.values())):
+            if isinstance(result, Exception):
+                yield json.dumps({"id": job.contour_id, "error": str(result)}) + "\n"
+            else:
+                data = base64.b64encode(result.read_bytes()).decode("ascii")
+                yield json.dumps({"id": job.contour_id, "src": f"data:image/webp;base64,{data}"}) + "\n"
+
+    return StreamingResponse(lines(), media_type="application/x-ndjson",
+                             headers={"Cache-Control": "no-store"})
+
+
 @router.post("/dataset/{dataset_id}/labels/convert-to-attribute")
 async def labels_to_attribute(
         dataset_id: int,
