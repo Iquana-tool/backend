@@ -34,7 +34,7 @@ from app.schemas.permissions import Permission
 from app.services.database_access import annotation_history as history_db
 from app.services.database_access import scene_graph as graph_db
 from app.services.label_to_attribute import convert_labels_to_attribute
-from app.services.object_query import ObjectQuery, run_query
+from app.services.object_query import ObjectQuery, query_page, run_query
 from app.services.permissions import ensure_permission, require
 
 router = APIRouter(prefix="/scene-graph", tags=["scene graph"])
@@ -513,6 +513,32 @@ async def query_objects(
     return {"success": True, "count": len(df), "scale_status": df.attrs["scale_status"],
             "columns": list(df.columns),
             "rows": df.astype(object).where(df.notna(), None).to_dict(orient="records")}
+
+
+class ObjectPageRequest(BaseModel):
+    query: ObjectQuery = Field(default_factory=ObjectQuery)
+    limit: int = Field(default=60, ge=1, le=500)
+    offset: int = Field(default=0, ge=0)
+
+
+@router.post("/dataset/{dataset_id}/objects/page")
+async def query_objects_page(
+        dataset_id: int,
+        body: ObjectPageRequest,
+        db: Session = Depends(get_session),
+        user: AuthenticatedUser = Depends(require(Permission.ANNOTATION_READ)),
+):
+    """One page of the objects matching a query, for the data manager's object grid.
+
+    ``total`` counts every match; ``label_counts`` counts the matches per label as if the
+    query named no label, so each label chip can say what choosing it would show. Each
+    item carries its image, bounding box (image pixels), a ``crop_version`` for the crop
+    URL (``/contours/{id}/crop?v=``) and its values from the export table (metrics in
+    ``units``, ``attr_*``, ``meta_*``, ``rel_*``, derived metrics).
+    """
+    with _graph_errors(db):
+        page = query_page(db, dataset_id, body.query, body.limit, body.offset)
+    return {"success": True, **page}
 
 
 @router.post("/dataset/{dataset_id}/labels/convert-to-attribute")
