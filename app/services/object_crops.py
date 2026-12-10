@@ -43,7 +43,7 @@ from app.database.masks import Masks
 logger = getLogger(__name__)
 
 #: Bump when the drawing changes, so cached crops are rendered again.
-CROP_STYLE_VERSION = 1
+CROP_STYLE_VERSION = 2
 
 #: Mirrors ``CLASS_PALETTE`` in the frontend's ``src/styles/theme.js``.
 LABEL_PALETTE = [
@@ -56,7 +56,7 @@ _BACKGROUND = (38, 42, 48)
 
 #: A crop never zooms in further than this many image pixels across, so a speck of a
 #: few pixels still shows some surroundings.
-MIN_SIDE_PX = 24
+MIN_SIDE_PX = 48
 
 #: Drawn at this multiple of the output size and scaled down, which smooths the lines.
 _SUPERSAMPLE = 2
