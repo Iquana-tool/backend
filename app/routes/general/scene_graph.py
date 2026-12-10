@@ -580,6 +580,8 @@ async def query_objects(
 class ObjectPageRequest(BaseModel):
     query: ObjectQuery = Field(default_factory=ObjectQuery)
     sort: ObjectSort = Field(default_factory=ObjectSort)
+    include_index: bool = Field(False, description="Also return every match (id, label, image, "
+                                                    "mask) in grid order, e.g. to select them all.")
     limit: int = Field(default=60, ge=1, le=500)
     offset: int = Field(default=0, ge=0)
 
@@ -610,7 +612,8 @@ async def query_objects_page(
     ``units``, ``attr_*``, ``meta_*``, ``rel_*``, derived metrics).
     """
     with _graph_errors(db):
-        page = query_page(db, dataset_id, body.query, body.limit, body.offset, body.sort)
+        page = query_page(db, dataset_id, body.query, body.limit, body.offset, body.sort,
+                          include_index=body.include_index)
     return {"success": True, **page}
 
 

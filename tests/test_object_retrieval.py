@@ -472,3 +472,11 @@ def test_an_unknown_sort_is_refused(db, world, corals):
 def test_sort_options_list_the_review_methods(http, ctx):  # noqa: F811
     keys = [o["key"] for o in http("ann").get(f"/scene-graph/dataset/{ctx['dataset_id']}/objects/sort-options").json()["options"]]
     assert keys[:2] == ["as_listed", "measurement"] and {"hierarchy", "confidence", "uncertainty"} <= set(keys)
+
+
+def test_a_page_can_carry_the_index_of_every_match(db, world, corals):
+    page = query_page(db, world["dataset"].id, ObjectQuery(label_ids=[world["polyp"].id]), 2, 0,
+                      include_index=True)
+    assert len(page["items"]) == 2 and len(page["index"]) == 5
+    assert [e["id"] for e in page["index"][:2]] == [i["id"] for i in page["items"]]
+    assert page["index"][0]["mask_id"] == world["mask"].id == page["items"][0]["mask_id"]

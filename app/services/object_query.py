@@ -557,7 +557,7 @@ def _bbox(contour: Contours, width: int, height: int) -> list[float]:
 
 
 def query_page(db: Session, dataset_id: int, query: ObjectQuery, limit: int, offset: int,
-               sort=None) -> dict:
+               sort=None, include_index: bool = False) -> dict:
     """One page of the matching objects, light enough to draw a grid of crops from.
 
     Only ids are fetched for every match, to count them and to count them per label;
@@ -572,7 +572,8 @@ def query_page(db: Session, dataset_id: int, query: ObjectQuery, limit: int, off
     sort = sort or object_sort.ObjectSort()
     status = _prepare(db, dataset_id, query, sort.metric if sort.method == object_sort.MEASUREMENT else None)
     any_label = query.model_copy(update={"label_ids": []})
-    id_rows = _filtered(db, dataset_id, any_label, (Contours.id, Contours.label_id, Images.id),
+    id_rows = _filtered(db, dataset_id, any_label,
+                        (Contours.id, Contours.label_id, Images.id, Contours.mask_id),
                         status["display_physical"]).all()
     keep = _derived_keep(db, dataset_id, query, status)
     if keep is not None:
@@ -617,12 +618,20 @@ def query_page(db: Session, dataset_id: int, query: ObjectQuery, limit: int, off
             "label_id": contour.label_id,
             "label": label.name,
             "parent_id": contour.parent_id,
+            "mask_id": contour.mask_id,
             "bbox": _bbox(contour, width, height),
             "image_size": [width, height],
             "crop_version": versions[contour.id],
             "values": {key: value for key, value in values.items() if value is not None},
         })
+    index = None
+    if include_index:
+        # Every match in grid order, light enough to select them all or start a queue.
+        by_id = {row[0]: row for row in id_rows}
+        index = [{"id": i, "label_id": by_id[i][1], "image_id": by_id[i][2], "mask_id": by_id[i][3]}
+                 for i in matched]
     return {
+        "index": index,
         "total": len(matched),
         "offset": offset,
         "limit": limit,
