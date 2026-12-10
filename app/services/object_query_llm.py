@@ -38,6 +38,7 @@ from app.services.object_query import (
 )
 
 FEATURE = "object_query.translate"
+STATUS_PHASES = ("overall", "calibrate", "annotate", "review")
 MAX_TEXT = 1000
 #: Example values per metadata key the model sees; attribute vocabularies go in whole.
 _SAMPLE_VALUES = 12
@@ -47,9 +48,10 @@ _SAMPLE_VALUES = 12
 
 class DraftCondition(BaseModel):
     """One condition, naming its subject the way the vocabulary lists it."""
-    kind: Literal["attribute", "metadata", "metric", "derived", "child_count"]
+    kind: Literal["attribute", "metadata", "metric", "derived", "child_count", "image_status"]
     name: str = Field(..., description="Attribute name, metadata key, metric key, derived metric key, "
-                                        "or for child_count the label of the children ('any' for any label).")
+                                        "for child_count the label of the children ('any' for any label), "
+                                        "for image_status the phase: overall, calibrate, annotate or review.")
     component: int = Field(0, ge=0, description="Only for multi-component metrics, e.g. 0 = L* of mean_color_lab.")
     op: Op
     value: str | float | bool | None = None
@@ -64,11 +66,12 @@ class DraftRelated(BaseModel):
 
 
 class ObjectQueryDraft(BaseModel):
-    labels: list[str] = Field(default_factory=list, description="Labels of the objects to find; empty = any.")
+    labels: list[str] = Field(default_factory=list,
+                              description="Labels of the objects to show. Empty = show images: those that "
+                                          "hold an object meeting the object conditions, if there are any.")
     conditions: list[DraftCondition] = Field(default_factory=list, max_length=12)
     related: list[DraftRelated] = Field(default_factory=list, max_length=6)
-    reviewed_only: bool = False
-    fully_annotated_only: bool = False
+    reviewed_only: bool = Field(False, description="Only objects someone approved in review.")
     paraphrase: str = Field(..., max_length=300,
                             description="The query in one plain line, e.g. 'Coral fragments with species = "
                                         "Acropora palmata and at least 50 Polyp children'.")
@@ -181,6 +184,12 @@ def _subject_type(condition: DraftCondition, vocab: Vocabulary) -> tuple[str | N
         if key not in vocab.derived:
             return None, [], f"no derived metric '{condition.name}' ({_known('derived metrics', (d['key'] for d in vocab.derived.values()))})"
         return "number", [], None
+    if condition.kind == "image_status":
+        from app.services import image_status as status_service
+        if key not in STATUS_PHASES:
+            return None, [], f"no status phase '{condition.name}' (phases: {', '.join(STATUS_PHASES)})"
+        states = list(status_service.OVERALL_STATES if key == "overall" else status_service.states_for_phase(key))
+        return "categorical", states, None
     if key not in ("any", "") and key not in vocab.labels:
         return None, [], f"no label '{condition.name}' for child_count ({_known('labels', (l['name'] for l in vocab.labels.values()))})"
     return "number", [], None
@@ -191,6 +200,8 @@ def _condition_problems(condition: DraftCondition, vocab: Vocabulary) -> list[st
     if problem:
         return [problem]
     where = f"{condition.kind} '{condition.name}'"
+    if condition.kind == "image_status" and condition.op not in ("eq", "ne", "in"):
+        return [f"{where}: a status takes eq, ne or in"]
     if condition.op == "cannot_tell" and condition.kind != "attribute":
         return [f"{where}: 'cannot_tell' is for attributes only"]
     if condition.op in ("lt", "lte", "gt", "gte") and condition.kind in ("attribute", "metadata") \
@@ -255,6 +266,8 @@ def _compile_condition(condition: DraftCondition, vocab: Vocabulary) -> Conditio
             fields["component"] = condition.component
     elif condition.kind == "derived":
         fields["derived"] = vocab.derived[key]["key"]
+    elif condition.kind == "image_status":
+        fields["image_status"] = key
     else:
         ids = [] if key in ("any", "") else [vocab.labels[key]["id"]]
         fields["child_count"] = ChildCount(label_ids=ids)
@@ -281,7 +294,6 @@ def compile_draft(draft: ObjectQueryDraft, vocab: Vocabulary) -> ObjectQuery:
             label_id=vocab.labels[r.other_label.strip().lower()]["id"] if r.other_label else None,
             negate=r.negate) for r in draft.related],
         exclude_unreviewed=draft.reviewed_only,
-        exclude_not_fully_annotated=draft.fully_annotated_only,
     )
 
 
@@ -309,7 +321,16 @@ Rules:
 - Never replace something the dataset does not have (a species, label or key) with
   something similar. Leave that condition out and explain it in not_expressible.
 - Ranges become two conditions (gte and lte).
-- reviewed_only / fully_annotated_only only when the user asks for it.
+- Objects or images: set labels when the request asks for objects ("coral fragments
+  with ..."). Leave labels empty when it asks for images or scans ("images with
+  Acropora palmata", "calibrated images from site Flat"); object conditions then
+  select the images that hold such an object.
+- Workflow status of the image is an image_status condition: name is the phase
+  (calibrate = calibrated, annotate = annotated / fully annotated, review = reviewed,
+  overall = all three), value is the state: not_started, in_progress, finished; review
+  can also be blocked (nothing annotated to review). "Calibrated and fully annotated" is
+  two conditions: calibrate eq finished and annotate eq finished.
+- reviewed_only means objects that someone approved; set it only when asked for.
 - If a current query is given, change it as the request says; if the request is a new
   question, replace it.
 - paraphrase: the resulting query in one plain line, as the user would say it.
@@ -323,7 +344,9 @@ def _as_draft_json(query: ObjectQuery, vocab: Vocabulary) -> str:
     by_id = {l["id"]: l["name"] for l in vocab.labels.values()}
     conditions = []
     for c in query.where:
-        if c.child_count is not None:
+        if c.image_status is not None:
+            kind, name = "image_status", c.image_status
+        elif c.child_count is not None:
             kind, name = "child_count", " or ".join(by_id.get(i, str(i)) for i in c.child_count.label_ids) or "any"
         else:
             kind = next(k for k in ("attribute", "metadata", "metric", "derived") if getattr(c, k) is not None)
@@ -342,7 +365,6 @@ def _as_draft_json(query: ObjectQuery, vocab: Vocabulary) -> str:
         "related": [{"type": r.type, "direction": r.direction, "negate": r.negate,
                      "other_label": by_id.get(r.label_id) if r.label_id else None} for r in query.related],
         "reviewed_only": query.exclude_unreviewed,
-        "fully_annotated_only": query.exclude_not_fully_annotated,
     })
 
 
@@ -376,6 +398,8 @@ def _context_message(text: str, vocab: Vocabulary, current: ObjectQuery | None) 
     lines += ["", "Derived metrics (key: name -- description):"]
     lines += [f"- {d['key']}: {d['name']}" + (f" -- {d['description']}" if d.get("description") else "")
               for d in vocab.derived.values()] or ["- none"]
+    lines += ["", "Image status phases: overall, calibrate, annotate, review; "
+                  "states: not_started, in_progress, finished (review also blocked)."]
     lines += ["", "Relationships:"]
     lines += [f"- {r['name']}" + (" (symmetric)" if r["symmetric"] else "")
               for r in vocab.relationships.values()] or ["- none"]

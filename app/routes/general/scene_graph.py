@@ -35,7 +35,7 @@ from app.services.database_access import annotation_history as history_db
 from app.services.database_access import scene_graph as graph_db
 from app.services.label_to_attribute import convert_labels_to_attribute
 from app.services import llm, object_query_llm
-from app.services.object_query import ObjectQuery, query_page, run_query
+from app.services.object_query import ObjectQuery, match_images, query_page, run_query
 from app.services.object_query_llm import TranslateRequest, TranslateResponse
 from app.services.permissions import ensure_permission, require
 
@@ -550,6 +550,25 @@ class ObjectCropsRequest(BaseModel):
     colors: dict[int, str] = Field(default_factory=dict,
                                    description="Outline colour per object id; default: the label's.")
     children: bool = True
+
+
+@router.post("/dataset/{dataset_id}/images/match")
+async def match_images_route(
+        dataset_id: int,
+        body: ObjectQuery,
+        db: Session = Depends(get_session),
+        user: AuthenticatedUser = Depends(require(Permission.ANNOTATION_READ)),
+):
+    """The ids of the images an object query selects, for the data manager's image grid.
+
+    Image conditions (metadata, workflow status) select images directly; object
+    conditions select the images holding at least one matching object. With labels in
+    the query, the images holding a matching object of those labels. Also the objects
+    per label (``label_counts``), for the label chips.
+    """
+    with _graph_errors(db):
+        result = match_images(db, dataset_id, body)
+    return {"success": True, **result}
 
 
 @router.post("/dataset/{dataset_id}/objects/crops")

@@ -192,3 +192,23 @@ def test_nothing_is_sent_when_the_dataset_has_llms_off(http, world, db):
     response = http.client.post(http.url, json={"text": "all fragments"})
     assert response.status_code == 403
     assert http.sent == []
+
+
+def test_image_status_and_images_compile(db, world, reef):
+    draft = ObjectQueryDraft.model_validate(_draft(conditions=[
+        {"kind": "image_status", "name": "Calibrate", "op": "eq", "value": "Finished"},
+        {"kind": "attribute", "name": "species", "op": "eq", "value": "Acropora"},
+    ]), context={"vocabulary": reef["vocab"]})
+    query = compile_draft(draft, reef["vocab"])
+    assert query.label_ids == []         # images holding an Acropora fragment
+    assert (query.where[0].image_status, query.where[0].value) == ("calibrate", "finished")
+
+
+def test_image_status_problems_are_reported(db, world, reef):
+    bad = [{"kind": "image_status", "name": "quality", "op": "eq", "value": "finished"},
+           {"kind": "image_status", "name": "calibrate", "op": "eq", "value": "blocked"},
+           {"kind": "image_status", "name": "review", "op": "gt", "value": "finished"}]
+    problems = draft_problems(ObjectQueryDraft.model_validate(_draft(conditions=bad)), reef["vocab"])
+    assert any("no status phase 'quality'" in p for p in problems)
+    assert any("'blocked' is not a value" in p for p in problems)
+    assert any("eq, ne or in" in p for p in problems)

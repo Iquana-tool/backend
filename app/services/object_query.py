@@ -67,6 +67,10 @@ _METRIC_OPS = {"eq", "ne", "lt", "lte", "gt", "gte", "set", "not_set"}
 #: Operators a child count accepts: a count always exists (it can be 0).
 _COUNT_OPS = {"eq", "ne", "lt", "lte", "gt", "gte"}
 
+#: The workflow phases an image's status is read on (see ``app.services.image_status``).
+StatusPhase = Literal["overall", "calibrate", "annotate", "review"]
+_STATUS_OPS = {"eq", "ne", "in"}
+
 
 class ChildCount(BaseModel):
     """The number of the object's direct children, e.g. the polyps of a coral fragment."""
@@ -81,6 +85,9 @@ class Condition(BaseModel):
     metric: str | None = Field(default=None, description="A metric key, e.g. 'area' or 'mean_color_lab'.")
     derived: str | None = Field(default=None, description="The key of one of the dataset's derived metrics.")
     child_count: ChildCount | None = None
+    image_status: StatusPhase | None = Field(
+        default=None, description="A workflow phase of the object's image; the value is its state: "
+                                  "not_started, in_progress or finished (review also: blocked).")
     component: int = Field(default=0, ge=0,
                            description="For multi-value metrics: 0/1/2 = L*/a*/b* of mean_color_lab.")
     op: Op = "eq"
@@ -89,14 +96,17 @@ class Condition(BaseModel):
 
     @model_validator(mode="after")
     def _one_subject(self):
-        subjects = (self.attribute, self.metadata, self.metric, self.derived, self.child_count)
+        subjects = (self.attribute, self.metadata, self.metric, self.derived, self.child_count,
+                    self.image_status)
         if sum(x is not None for x in subjects) != 1:
             raise ValueError("A condition names exactly one of 'attribute', 'metadata', 'metric', "
-                             "'derived' or 'child_count'.")
+                             "'derived', 'child_count' or 'image_status'.")
         if self.op == "cannot_tell" and self.attribute is None:
             raise ValueError("'cannot_tell' applies to attributes only.")
         if (self.metric is not None or self.derived is not None) and self.op not in _METRIC_OPS:
             raise ValueError(f"A metric condition takes one of {', '.join(sorted(_METRIC_OPS))}.")
+        if self.image_status is not None and self.op not in _STATUS_OPS:
+            raise ValueError(f"An image status takes one of {', '.join(sorted(_STATUS_OPS))}.")
         if self.child_count is not None and self.op not in _COUNT_OPS:
             raise ValueError(f"A child count takes one of {', '.join(sorted(_COUNT_OPS))}.")
         return self
@@ -315,6 +325,31 @@ def scale_status(db: Session, dataset_id: int, query: ObjectQuery) -> dict:
                                   query.exclude_unreviewed, db)
 
 
+def _status_filter(db: Session, dataset_id: int, condition: Condition):
+    """The image is in the given state of a workflow phase (calibrated, fully annotated...).
+
+    Status is computed per image by ``app.services.image_status`` (calibration counts,
+    mask flags, open rejections), not stored, so the matching image ids are worked out
+    here and the query filters on them.
+    """
+    from app.services import image_status as status_service
+
+    phase = condition.image_status
+    allowed = (status_service.OVERALL_STATES if phase == "overall"
+               else status_service.states_for_phase(phase))
+    wanted = condition.values if condition.op == "in" else [condition.value]
+    unknown = [f"'{v}'" for v in wanted if v not in allowed]
+    if unknown or not wanted:
+        raise InvalidSceneGraphError(
+            f"Image status '{phase}': {', '.join(unknown) or 'no value'} is not one of {', '.join(allowed)}.")
+    images = db.query(Images).filter(Images.dataset_id == dataset_id).all()
+    statuses = status_service.status_for_images(db, images)
+    state_of = {image_id: (entry["status"] if phase == "overall" else entry["phases"][phase])
+                for image_id, entry in statuses.items()}
+    matching = [i for i, state in state_of.items() if (state in wanted) != (condition.op == "ne")]
+    return Images.id.in_(matching)
+
+
 def _related_filter(db: Session, dataset_id: int, condition: RelatedCondition):
     rel_type = graph_db.find_relationship_type(db, dataset_id, condition.type)
     if rel_type is None:
@@ -362,6 +397,8 @@ def _filtered(db: Session, dataset_id: int, query: ObjectQuery, entities, displa
             sql = sql.filter(_attribute_filter(db, dataset_id, condition))
         elif condition.metadata is not None:
             sql = sql.filter(_metadata_filter(db, dataset_id, condition))
+        elif condition.image_status is not None:
+            sql = sql.filter(_status_filter(db, dataset_id, condition))
         elif condition.child_count is not None:
             sql = sql.filter(_child_count_filter(db, dataset_id, condition, query))
     for condition in query.related:
@@ -568,3 +605,48 @@ def query_page(db: Session, dataset_id: int, query: ObjectQuery, limit: int, off
         "units": _column_units(query, dataset_id, db, status["display_unit"]),
         "items": items,
     }
+
+
+def _is_object_condition(condition: Condition) -> bool:
+    """True for a condition about the object itself, False for one about its image."""
+    return condition.metadata is None and condition.image_status is None
+
+
+def match_images(db: Session, dataset_id: int, query: ObjectQuery) -> dict:
+    """The images a query selects, for the data manager when no label is chosen.
+
+    Conditions on the image (metadata, status, fully annotated) select images directly,
+    with or without objects on them. Conditions on objects (attribute, measurement,
+    derived measurement, child count, relationship) select the images that hold at
+    least one object meeting all of them. ``label_counts`` are the objects matching the
+    query per label, as in :func:`query_page`, so the label chips have their numbers.
+    """
+    status = _prepare(db, dataset_id, query)
+    any_label = query.model_copy(update={"label_ids": []})
+    rows = _filtered(db, dataset_id, any_label, (Contours.id, Contours.label_id, Images.id),
+                     status["display_physical"]).all()
+    keep = _derived_keep(db, dataset_id, query, status)
+    if keep is not None:
+        rows = [row for row in rows if row[0] in keep]
+    label_counts: dict[str, int] = {}
+    for _, label_id, _ in rows:
+        label_counts[str(label_id)] = label_counts.get(str(label_id), 0) + 1
+
+    wanted = set(query.label_ids)
+    if wanted or query.related or any(_is_object_condition(c) for c in query.where):
+        image_ids = sorted({image_id for _, label_id, image_id in rows if not wanted or label_id in wanted})
+    else:
+        sql = db.query(Images.id).filter(Images.dataset_id == dataset_id)
+        if query.image_ids is not None:
+            sql = sql.filter(Images.id.in_(query.image_ids))
+        if query.exclude_not_fully_annotated:
+            sql = sql.filter(exists(select(Masks.id).where(Masks.image_id == Images.id,
+                                                           Masks.fully_annotated == True)))  # noqa: E712
+        for condition in query.where:
+            if condition.metadata is not None:
+                sql = sql.filter(_metadata_filter(db, dataset_id, condition))
+            else:
+                sql = sql.filter(_status_filter(db, dataset_id, condition))
+        image_ids = sorted(row[0] for row in sql)
+    return {"image_ids": image_ids, "total": len(image_ids), "label_counts": label_counts,
+            "scale_status": status, "units": _column_units(query, dataset_id, db, status["display_unit"])}

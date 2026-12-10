@@ -368,3 +368,64 @@ def test_render_many_reports_failures_without_stopping(db, pictured):
                object_crops.render_many([object_crops.plan_crop(db, good.id), broken])}
     assert results[good.id].is_file()
     assert isinstance(results[-1], object_crops.ObjectCropError)
+
+
+# --------------------------------------------------------------------------- #
+# Image status and image matching (the data manager with no label chosen)
+# --------------------------------------------------------------------------- #
+def _second_world_image(db, world, name="empty.png"):
+    from app.database.images import Images
+    from app.database.masks import Masks
+    image = Images(dataset_id=world["dataset"].id, file_name=name, file_path=f"/tmp/{name}",
+                   thumbnail_file_path="/tmp/t2.png", width=WIDTH, height=HEIGHT, color_mode="RGB",
+                   scale_x=1.0, scale_y=1.0, unit="px")
+    db.add(image)
+    db.flush()
+    db.add(Masks(image_id=image.id, fully_annotated=False, file_path=f"/tmp/m_{name}"))
+    db.commit()
+    return image
+
+
+def test_an_image_status_condition_follows_the_workflow(db, world, corals):
+    annotated = Condition(image_status="annotate", op="eq", value="finished")
+    assert _ids(db, world, where=[annotated]) == []
+    world["mask"].fully_annotated = True
+    db.commit()
+    assert len(_ids(db, world, where=[annotated])) == 9      # every object on that image
+    started = Condition(image_status="annotate", op="in", values=["in_progress", "not_started"])
+    assert _ids(db, world, where=[started]) == []
+
+
+def test_image_status_values_are_checked(db, world, corals):
+    with pytest.raises(ValidationError, match="image status takes"):
+        Condition(image_status="review", op="gt", value="finished")
+    with pytest.raises(InvalidSceneGraphError, match="'done' is not one of"):
+        _ids(db, world, where=[Condition(image_status="annotate", op="eq", value="done")])
+    with pytest.raises(InvalidSceneGraphError, match="'blocked' is not one of"):
+        _ids(db, world, where=[Condition(image_status="calibrate", op="eq", value="blocked")])
+
+
+def test_images_match_by_image_conditions_even_without_objects(db, world, corals):
+    from app.services.object_query import match_images
+    empty = _second_world_image(db, world)
+    everything = match_images(db, world["dataset"].id, ObjectQuery())
+    assert everything["image_ids"] == [world["image"].id, empty.id]
+    not_started = match_images(db, world["dataset"].id, ObjectQuery(
+        where=[Condition(image_status="annotate", op="eq", value="not_started")]))
+    assert not_started["image_ids"] == [empty.id]
+
+
+def test_images_match_by_the_objects_they_hold(db, world, corals):
+    from app.services.object_query import match_images
+    empty = _second_world_image(db, world)
+    polyps = Condition(child_count=ChildCount(label_ids=[world["polyp"].id]), op="gte", value=3)
+    result = match_images(db, world["dataset"].id, ObjectQuery(where=[polyps]))
+    assert result["image_ids"] == [world["image"].id] and empty.id not in result["image_ids"]
+    assert result["label_counts"] == {str(world["fragment"].id): 1}
+
+
+def test_the_image_match_route(http, ctx):  # noqa: F811
+    response = http("ann").post(f"/scene-graph/dataset/{ctx['dataset_id']}/images/match",
+                                json={"where": [{"image_status": "annotate", "op": "eq", "value": "in_progress"}]})
+    assert response.status_code == 200, response.text
+    assert response.json()["image_ids"] == [ctx["image_id"]]
