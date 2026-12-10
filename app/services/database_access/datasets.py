@@ -32,6 +32,7 @@ from app.services.database_access.image_metadata import get_metadata_for_dataset
 from app.services.database_access.images import load_images_for_display
 from app.services.database_access.labels import get_hierarchical_label_name
 from app.services.database_access import derived_metrics as derived_db
+from app.services import quantification_scope
 from app.services.database_access import scene_graph as graph_db
 from app.services.database_access.members import ensure_owner_membership
 from app.services.derived_metrics import (
@@ -312,6 +313,7 @@ async def get_dataset_as_df(
     )
     if image_id is not None:
         query = query.filter(Images.id == image_id)
+    query = quantification_scope.restrict(query)
     if exclude_not_fully_annotated:
         query = query.filter(Masks.fully_annotated == True)
     if exclude_unreviewed:
@@ -586,6 +588,7 @@ def _scope_contour_query(
     )
     if image_id is not None:
         query = query.filter(Images.id == image_id)
+    query = quantification_scope.restrict(query)
     if exclude_not_fully_annotated:
         query = query.filter(Masks.fully_annotated == True)
     if exclude_unreviewed:
@@ -644,6 +647,7 @@ def _resolve_scale_display(
     # physical units whenever THAT image is calibrated, even in a dataset that mixes.
     if image_id is not None:
         unit_rows = unit_rows.filter(Images.id == image_id)
+    unit_rows = quantification_scope.restrict(unit_rows)
     if exclude_not_fully_annotated:
         unit_rows = unit_rows.filter(Masks.fully_annotated == True)
     if exclude_unreviewed:
@@ -1039,6 +1043,7 @@ async def get_quantification_summary(
         # purpose - it is which objects we are counting at all, so it applies here too.
         if image_id is not None:
             count_query = count_query.filter(Images.id == image_id)
+        count_query = quantification_scope.restrict(count_query)
 
         result: dict[str, dict[str, int]] = {}
         for row in count_query.all():
