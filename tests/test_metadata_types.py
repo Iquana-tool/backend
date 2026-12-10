@@ -660,3 +660,12 @@ def test_type_catalog_says_what_can_be_grouped(ctx, client):
     assert types["categorical"]["groupable"] is True
     assert types["number"]["groupable"] is False
     assert types["number"]["ordered"] is True
+
+
+def test_a_semicolon_file_with_a_spelled_out_file_column_is_read(ctx):
+    db = ctx["db"]
+    content = _csv("File Name;site", "img_0.png;reef_a", "img_1.png;reef_b")
+
+    result = metadata_csv.import_csv(db, ctx["dataset_id"], content, dry_run=True)
+
+    assert result["matched"] == 2

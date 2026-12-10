@@ -1,7 +1,11 @@
-from sqlalchemy import JSON, Boolean, Column, ForeignKey, Index, Integer, String, false
+from sqlalchemy import JSON, Boolean, Column, ForeignKey, Index, Integer, String, Text, false
 from sqlalchemy.orm import relationship
 
 from . import database
+
+#: The description says what the data is, where it comes from and what the dataset is for.
+#: The annotation-plan assistant reads it, so it is long enough for a paragraph or two.
+MAX_DESCRIPTION = 4000
 
 
 class Datasets(database):
@@ -15,7 +19,7 @@ class Datasets(database):
     )
     id = Column(Integer, primary_key=True, autoincrement=True)
     name = Column(String(50), nullable=False)
-    description = Column(String(255), nullable=True)
+    description = Column(Text, nullable=True)
     dataset_type = Column(String(20), nullable=False)  # Type of dataset, e.g., "image", "scan", "DICOM"
     folder_path = Column(String(255), nullable=False)  # Path to the dataset folder on disk
     # Immutable provenance: who created the dataset. Control over it lives on the

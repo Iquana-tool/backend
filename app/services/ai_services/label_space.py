@@ -21,12 +21,8 @@ from app.services.credentials import LlmConfig
 
 logger = getLogger(__name__)
 
-_SYSTEM_PROMPT = """You are an expert in annotation schemas for image segmentation.
-Given a plain-language description of what a user wants to segment, design a clear
-label space organised by physical containment.
-
-Rules:
-- Nesting means PART OF, never "kind of". A child label must be a part or component of
+#: How a label space is organised. Shared with the annotation-plan assistant.
+LABEL_RULES = """- Nesting means PART OF, never "kind of". A child label must be a part or component of
   its parent: "Nucleus" under "Cell" means a nucleus is part of a cell. If you cannot say
   "an X is part of a Y", X must not be nested under Y.
 - A label is what the OUTLINE is. Anything that would not change the outline is an
@@ -46,8 +42,20 @@ Rules:
 - Use concise, Title Case names a domain expert would recognise.
 - Do not exceed the requested maximum depth or total label count.
 - Do not invent a "Background" label unless the user explicitly asks for one.
-- Add a short `description` to each label explaining what it covers.
-Return only the structured hierarchy."""
+- Add a short `description` to each label explaining what it covers."""
+
+_SYSTEM_PROMPT = (
+    """You are an expert in annotation schemas for image segmentation.
+Given a plain-language description of what a user wants to segment, design a clear
+label space organised by physical containment.
+
+Rules:
+"""
+    + LABEL_RULES
+    + "\nReturn only the structured hierarchy."
+)
+
+PROMPT = llm.Prompt(name="label_space", system=_SYSTEM_PROMPT)
 
 PROMPT = llm.Prompt(name="label_space", system=_SYSTEM_PROMPT)
 
