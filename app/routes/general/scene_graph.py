@@ -34,7 +34,9 @@ from app.schemas.permissions import Permission
 from app.services.database_access import annotation_history as history_db
 from app.services.database_access import scene_graph as graph_db
 from app.services.label_to_attribute import convert_labels_to_attribute
+from app.services import llm, object_query_llm
 from app.services.object_query import ObjectQuery, query_page, run_query
+from app.services.object_query_llm import TranslateRequest, TranslateResponse
 from app.services.permissions import ensure_permission, require
 
 router = APIRouter(prefix="/scene-graph", tags=["scene graph"])
@@ -591,6 +593,25 @@ async def stream_object_crops(
 
     return StreamingResponse(lines(), media_type="application/x-ndjson",
                              headers={"Cache-Control": "no-store"})
+
+
+@router.post("/dataset/{dataset_id}/objects/translate", response_model=TranslateResponse)
+def translate_object_query(
+        dataset_id: int,
+        body: TranslateRequest,
+        db: Session = Depends(get_session),
+        user: AuthenticatedUser = Depends(require(Permission.ANNOTATION_READ)),
+):
+    """A sentence ("coral fragments of species X with at least 50 polyps") as an object
+    query, with a one-line paraphrase and notes on what it could not express.
+
+    Nothing is run: the caller shows the query as editable filters and runs it with
+    ``/objects/page``. The LLM sees the dataset's vocabulary (label, attribute, metadata,
+    metric and relationship names, some values), never an image. 403 when the dataset
+    has LLM assistants switched off. Plain ``def``: the LLM call blocks.
+    """
+    config = llm.resolve(user, db, dataset_id)
+    return object_query_llm.translate(config, db, user.username, dataset_id, body)
 
 
 @router.post("/dataset/{dataset_id}/labels/convert-to-attribute")
