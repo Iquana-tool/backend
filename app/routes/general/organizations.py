@@ -14,7 +14,7 @@ Who may do what:
 None of these roles reaches into a dataset. Access to data comes only from a
 dataset role, held directly or through a team (see ``/datasets/{id}/teams``).
 """
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from app.database import get_session
@@ -30,6 +30,7 @@ from app.schemas.organizations import (
 )
 from app.schemas.permissions import Permission
 from app.services import credentials as credentials_service
+from app.services import llm_usage
 from app.services.auth import get_current_user
 from app.services.database_access import organizations as organizations_db
 from app.services.permissions import require_global
@@ -256,3 +257,14 @@ async def delete_organization_llm_key(organization_id: int,
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
                             detail="The organisation has no LLM key.")
     return {"success": True, "message": "Organisation LLM key removed."}
+
+
+@router.get("/organizations/{organization_id}/llm-usage")
+def organization_llm_usage(organization_id: int,
+                           days: int = Query(30, ge=1, le=llm_usage.MAX_DAYS),
+                           db: Session = Depends(get_session),
+                           user: AuthenticatedUser = Depends(get_current_user)):
+    """The calls paid with the organisation's key, per member. Personal keys are not shown."""
+    organizations_db.ensure_organization_admin(user, organization_id)
+    organizations_db.get_organization(organization_id, db)
+    return {"success": True, "usage": llm_usage.for_organization(db, organization_id, days)}

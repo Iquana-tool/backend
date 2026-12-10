@@ -89,6 +89,7 @@ def import_models():
         dataset_model_routing_configs,
         inference_jobs,
         labels,
+        llm_calls,
         masks,
         model_favorites,
         model_label_mappings,
@@ -123,6 +124,8 @@ _ADDED_COLUMNS = [
     ("masks", "fully_annotated_by", "VARCHAR"),
     ("masks", "fully_annotated_at", "TIMESTAMP"),
     ("reviewer_contour_association", "reviewed_at", "TIMESTAMP"),
+    # Counterpart of Alembic 0020.
+    ("datasets", "llm_images_allowed", "BOOLEAN NOT NULL DEFAULT 0"),
 ]
 
 

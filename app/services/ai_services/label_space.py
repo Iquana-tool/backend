@@ -1,16 +1,8 @@
 """LLM-assisted label-space generation.
 
-Provider-agnostic: built on LiteLLM (one call signature for ~100 providers,
-selected by the ``LABEL_SPACE_LLM_MODEL`` prefix, e.g. ``anthropic/...``,
-``openai/...``, ``gemini/...``, ``ollama/...``) and Instructor, which coerces
-the model output into a validated :class:`LabelSpaceDraft` and retries on
-schema-validation errors.
-
-Which key and model a call uses is decided per caller by
-:func:`app.services.credentials.resolve_llm` -- a personal key, the organisation's,
-or the instance's -- and handed in as an :class:`LlmConfig`. It is resolved on
-every call, so a key rotated anywhere takes effect on the next generation. The
-instance's key still defaults to the environment (see ``config.py`` / ``.env``):
+The call goes through `app.services.llm`, which picks the key (personal, organisation
+or instance), validates the answer as a :class:`LabelSpaceDraft` and logs the call.
+The instance's key still defaults to the environment (see ``config.py`` / ``.env``):
 
     LABEL_SPACE_LLM_MODEL     LiteLLM model id, default ``anthropic/claude-opus-4-8``.
     LABEL_SPACE_LLM_API_KEY   API key for the matching provider.
@@ -21,8 +13,10 @@ from __future__ import annotations
 from logging import getLogger
 
 from fastapi import HTTPException
+from sqlalchemy.orm import Session
 
 from app.schemas.label_space import DraftLabel, LabelSpaceDraft
+from app.services import llm
 from app.services.credentials import LlmConfig
 
 logger = getLogger(__name__)
@@ -55,6 +49,8 @@ Rules:
 - Add a short `description` to each label explaining what it covers.
 Return only the structured hierarchy."""
 
+PROMPT = llm.Prompt(name="label_space", system=_SYSTEM_PROMPT)
+
 
 def _count(labels: list[DraftLabel]) -> int:
     return sum(1 + _count(child.children) for child in labels) if labels else 0
@@ -71,39 +67,13 @@ def _depth(labels: list[DraftLabel], current: int = 1) -> int:
 class LabelSpaceService:
     """Generates and refines draft label hierarchies via an LLM."""
 
-    def _client(self):
-        # Imported lazily so the rest of the app runs without the optional deps installed.
-        try:
-            import instructor
-            import litellm
-        except ImportError as exc:  # pragma: no cover - depends on optional install
-            raise HTTPException(
-                status_code=503,
-                detail="Label-space generation requires the 'litellm' and 'instructor' packages.",
-            ) from exc
-        return instructor.from_litellm(litellm.completion)
-
-    def _create(self, config: LlmConfig, messages: list[dict], model: str | None,
+    def _create(self, config: LlmConfig, db: Session, *, username: str | None, feature: str,
+                user_message: str, dataset_id: int | None, model: str | None,
                 max_depth: int, max_labels: int) -> LabelSpaceDraft:
-        client = self._client()
-        kwargs = dict(
-            model=model or config.model,
-            response_model=LabelSpaceDraft,
-            messages=messages,
-            api_key=config.api_key,
-            max_retries=2,
-            temperature=0.2,
-        )
-        if config.api_base:
-            kwargs["api_base"] = config.api_base
-        try:
-            draft: LabelSpaceDraft = client.chat.completions.create(**kwargs)
-        except HTTPException:
-            raise
-        except Exception as exc:  # noqa: BLE001 - normalise any provider error
-            logger.exception("Label-space generation failed")
-            raise HTTPException(status_code=502, detail=f"LLM request failed: {exc}") from exc
-
+        draft = llm.structured(
+            config, db, username=username, feature=feature, prompt=PROMPT,
+            response_model=LabelSpaceDraft, messages=[{"role": "user", "content": user_message}],
+            dataset_id=dataset_id, model=model)
         return self._validate(draft, max_depth, max_labels)
 
     @staticmethod
@@ -140,26 +110,29 @@ class LabelSpaceService:
             )
         return draft
 
-    def generate(self, config: LlmConfig, description: str, max_depth: int, max_labels: int,
+    def generate(self, config: LlmConfig, db: Session, *, username: str | None, description: str,
+                 max_depth: int, max_labels: int, dataset_id: int | None = None,
                  model: str | None = None) -> LabelSpaceDraft:
         user = (
             f"Description of what to segment:\n{description}\n\n"
             f"Constraints: maximum depth {max_depth}, maximum {max_labels} labels total."
         )
-        messages = [
-            {"role": "system", "content": _SYSTEM_PROMPT},
-            {"role": "user", "content": user},
-        ]
-        return self._create(config, messages, model, max_depth, max_labels)
+        return self._create(config, db, username=username, feature="label_space.generate",
+                            user_message=user, dataset_id=dataset_id, model=model,
+                            max_depth=max_depth, max_labels=max_labels)
 
     def refine(
         self,
         config: LlmConfig,
+        db: Session,
+        *,
+        username: str | None,
         current_draft: LabelSpaceDraft,
         message: str,
         description: str | None,
         max_depth: int,
         max_labels: int,
+        dataset_id: int | None = None,
         model: str | None = None,
     ) -> LabelSpaceDraft:
         context = f"Original description:\n{description}\n\n" if description else ""
@@ -170,8 +143,6 @@ class LabelSpaceService:
             f"Constraints: maximum depth {max_depth}, maximum {max_labels} labels total. "
             f"Return the full revised hierarchy."
         )
-        messages = [
-            {"role": "system", "content": _SYSTEM_PROMPT},
-            {"role": "user", "content": user},
-        ]
-        return self._create(config, messages, model, max_depth, max_labels)
+        return self._create(config, db, username=username, feature="label_space.refine",
+                            user_message=user, dataset_id=dataset_id, model=model,
+                            max_depth=max_depth, max_labels=max_labels)

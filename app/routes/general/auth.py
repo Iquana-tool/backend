@@ -1,6 +1,6 @@
 import json
 
-from fastapi import APIRouter, HTTPException, Depends, Request
+from fastapi import APIRouter, HTTPException, Depends, Query, Request
 from fastapi.security import OAuth2PasswordRequestForm
 from iquana_toolbox.schemas.user import User
 from sqlalchemy.exc import IntegrityError
@@ -13,6 +13,7 @@ from app.schemas.account_invites import InviteRegistration
 from app.schemas.auth_user import AuthenticatedUser
 from app.schemas.credentials import CredentialKind, LlmCredentialSet
 from app.services import credentials as credentials_service
+from app.services import llm_usage
 from app.services.auth import create_access_token, get_current_user, verify_password, get_password_hash
 from app.services.activity_log.emit import emit_navigation
 from app.services.database_access import account_invites as invites_db
@@ -161,3 +162,11 @@ def delete_personal_llm_key(current_user: AuthenticatedUser = Depends(get_curren
     if not credentials_service.delete_credential(db, CredentialKind.LLM, username=current_user.username):
         raise HTTPException(status_code=404, detail="You have no personal LLM key.")
     return {"success": True, "message": "Personal LLM key removed."}
+
+
+@router.get("/llm-usage")
+def my_llm_usage(days: int = Query(30, ge=1, le=llm_usage.MAX_DAYS),
+                 current_user: AuthenticatedUser = Depends(get_current_user),
+                 db: Session = Depends(get_session)):
+    """One's own LLM calls over the last `days` days, whichever key paid for them."""
+    return {"success": True, "usage": llm_usage.for_account(db, current_user.username, days)}

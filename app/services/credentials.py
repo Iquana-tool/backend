@@ -49,9 +49,11 @@ class LlmConfig:
     source: str
     #: The ``credentials`` row, for personal and organisation keys.
     credential_id: int | None = None
+    #: The organisation the work belongs to, if any (see `work_organization`).
+    organization_id: int | None = None
 
 
-def _llm_from(credential: Credentials | None, source: str) -> LlmConfig | None:
+def _llm_from(credential: Credentials | None, source: str, organization_id: int | None) -> LlmConfig | None:
     if credential is None:
         return None
     api_key = secrets.decrypt(credential.secret)
@@ -60,7 +62,7 @@ def _llm_from(credential: Credentials | None, source: str) -> LlmConfig | None:
         # rather than failing the call. `secrets.decrypt` has logged it.
         return None
     return LlmConfig(model=credential.model or "", api_key=api_key, api_base=credential.api_base,
-                     source=source, credential_id=credential.id)
+                     source=source, credential_id=credential.id, organization_id=organization_id)
 
 
 def work_organization(user: AuthenticatedUser, dataset_id: int | None, db: Session) -> int | None:
@@ -78,20 +80,21 @@ def resolve_llm(user: AuthenticatedUser, db: Session, dataset_id: int | None = N
     if organization is None or organization.allow_personal_keys:
         personal = _llm_from(
             db.query(Credentials).filter_by(username=user.username, kind=CredentialKind.LLM.value).first(),
-            SOURCE_PERSONAL)
+            SOURCE_PERSONAL, organization_id)
         if personal is not None:
             return personal
     if organization is not None:
         shared = _llm_from(
             db.query(Credentials).filter_by(organization_id=organization.id, kind=CredentialKind.LLM.value).first(),
-            SOURCE_ORGANIZATION)
+            SOURCE_ORGANIZATION, organization_id)
         if shared is not None:
             return shared
 
     instance = settings_service.get_many("llm_model", "llm_api_key", "llm_api_base", db=db)
     if instance["llm_api_key"]:
         return LlmConfig(model=instance["llm_model"] or "", api_key=instance["llm_api_key"],
-                         api_base=instance["llm_api_base"], source=SOURCE_INSTANCE)
+                         api_base=instance["llm_api_base"], source=SOURCE_INSTANCE,
+                         organization_id=organization_id)
     return None
 
 
