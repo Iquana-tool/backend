@@ -429,6 +429,64 @@ async def delete_relationships(
     return {"success": True, "deleted": [state["id"] for state in deleted]}
 
 
+class GroupCreate(BaseModel):
+    contour_ids: list[int] = Field(..., min_length=2, max_length=1000)
+    type_id: int | None = None
+    type_name: str | None = None
+
+
+class RelationshipRemoval(BaseModel):
+    contour_ids: list[int] = Field(..., min_length=1, max_length=5000)
+    type_id: int | None = None
+    type_name: str | None = None
+
+
+@router.post("/dataset/{dataset_id}/groups")
+async def add_group(
+        dataset_id: int,
+        body: GroupCreate,
+        db: Session = Depends(get_session),
+        user: AuthenticatedUser = Depends(require(Permission.ANNOTATION_CREATE)),
+):
+    """Put two or more objects, on any images of the dataset, into one undirected group
+    of a relationship type ("same_colony"). A group with exactly these members is reused.
+    Its id is what the members share in the export (``<type>_group``)."""
+    with _graph_errors(db):
+        group, created = graph_db.add_group(db, dataset_id, body.contour_ids, type_id=body.type_id,
+                                            type_name=body.type_name, username=user.username)
+        result = graph_db.edge_to_dict(group)
+    db.commit()
+    history_db.record_relationship_changes(db, user.username, created=created, deleted=[])
+    return {"success": True, "group": result, "created": bool(created)}
+
+
+@router.post("/dataset/{dataset_id}/relationships/remove")
+async def remove_from_relationships(
+        dataset_id: int,
+        body: RelationshipRemoval,
+        db: Session = Depends(get_session),
+        user: AuthenticatedUser = Depends(require(Permission.ANNOTATION_EDIT_OWN)),
+):
+    """Take objects out of their relationships (of one type, if named): edges with one of
+    them as an end go, groups lose them (and go once fewer than two members are left).
+    Changing someone else's relationships needs ``annotation.edit_any``."""
+    with _graph_errors(db):
+        if not user.has_permission(dataset_id, Permission.ANNOTATION_EDIT_ANY):
+            graph_db.contours_in_dataset(db, dataset_id, body.contour_ids)
+            authors = {rel.author_username for rel in graph_db.relationships_of_contours(db, body.contour_ids)}
+            if authors - {None, user.username}:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                                    detail="Some of these relationships were made by someone else.")
+        deleted, changed = graph_db.remove_from_relationships(
+            db, dataset_id, body.contour_ids, type_id=body.type_id, type_name=body.type_name)
+        after = [graph_db.edge_state(db.get(ObjectRelationships, state["id"])) for state in changed]
+    db.commit()
+    # A group that lost members is recorded as replaced: undo brings the old membership back.
+    history_db.record_relationship_changes(db, user.username, created=after, deleted=[*deleted, *changed])
+    return {"success": True, "deleted": [state["id"] for state in deleted],
+            "changed": [state["id"] for state in changed]}
+
+
 @router.post("/dataset/{dataset_id}/relationships/confirm")
 async def confirm_relationships(
         dataset_id: int,

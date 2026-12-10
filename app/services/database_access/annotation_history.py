@@ -250,7 +250,8 @@ def _restore_graph(snapshot: dict, revived_ids: set[int], db: Session) -> list[s
 
     lost_edges = 0
     for state in snapshot.get("relationships", []):
-        if state["subject_id"] not in revived_ids and state["object_id"] not in revived_ids:
+        members = {m["contour_id"] for m in graph_db._state_members(state)}
+        if not members & revived_ids:
             continue
         if not graph_db.restore_edge(db, state):
             lost_edges += 1
@@ -427,14 +428,18 @@ def record_attribute_changes(db: Session, username: str, changes: list[dict],
 
 def record_relationship_changes(db: Session, username: str, created: list[dict],
                                 deleted: list[dict], group_id: str | None = None) -> None:
-    """Record edges created and deleted. Each edge is filed under its subject's image."""
-    subject_ids = {state["subject_id"] for state in [*created, *deleted]}
+    """Record relationships created and deleted. Each is filed under the image of its
+    subject (an edge) or of its first member (a group)."""
+    def anchor(state: dict) -> int:
+        return state.get("subject_id") or graph_db._state_members(state)[0]["contour_id"]
+
+    subject_ids = {anchor(state) for state in [*created, *deleted]}
     mask_of = dict(db.query(Contours.id, Contours.mask_id)
                    .filter(Contours.id.in_(subject_ids)).all()) if subject_ids else {}
     by_mask: dict[int, dict] = {}
     for key, states in (("created", created), ("deleted", deleted)):
         for state in states:
-            mask_id = mask_of.get(state["subject_id"])
+            mask_id = mask_of.get(anchor(state))
             if mask_id is None:
                 continue
             by_mask.setdefault(mask_id, {"created": [], "deleted": []})[key].append(state)

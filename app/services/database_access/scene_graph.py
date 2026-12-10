@@ -14,8 +14,8 @@ from __future__ import annotations
 from collections import defaultdict
 from logging import getLogger
 
-from sqlalchemy import func
-from sqlalchemy.orm import Session
+from sqlalchemy import and_, func
+from sqlalchemy.orm import Session, aliased
 
 from app.database.contours import Contours
 from app.database.images import Images
@@ -28,7 +28,10 @@ from app.database.scene_graph import (
     STATUSES,
     ObjectAttributeDefinitions,
     ObjectAttributes,
+    ROLE_OBJECT,
+    ROLE_SUBJECT,
     ObjectRelationships,
+    RelationshipMembers,
     RelationshipTypes,
 )
 from app.exceptions import (
@@ -481,7 +484,7 @@ def list_relationship_types(db: Session, dataset_id: int) -> list[RelationshipTy
 
 
 def relationship_type_usage(db: Session, dataset_id: int) -> dict[int, int]:
-    """``{type_id: number of relationships}`` across the dataset."""
+    """``{type_id: number of relationships}`` across the dataset (edges and groups)."""
     rows = (db.query(ObjectRelationships.type_id, func.count(ObjectRelationships.id))
             .filter(ObjectRelationships.dataset_id == dataset_id)
             .group_by(ObjectRelationships.type_id)
@@ -523,13 +526,42 @@ def ensure_relationship_type(db: Session, dataset_id: int, name: str,
             or create_relationship_type(db, dataset_id, name, username=username))
 
 
+def _set_members(rel: ObjectRelationships, members: list[tuple[int, str | None]]) -> None:
+    """Make ``rel``'s members exactly ``(contour_id, role)`` pairs, editing in place.
+
+    The contour id is part of a member row's key, so a member that stays keeps its row
+    (and only changes its role); rebuilding the list would delete and re-insert the same
+    key in one flush.
+    """
+    wanted = dict(members)
+    for member in list(rel.members):
+        if member.contour_id not in wanted:
+            rel.members.remove(member)
+    have = {member.contour_id: member for member in rel.members}
+    for contour_id, role in wanted.items():
+        if contour_id in have:
+            have[contour_id].role = role
+        else:
+            rel.members.append(RelationshipMembers(contour_id=contour_id, role=role))
+
+
+def _set_ends(edge: ObjectRelationships, subject_id: int, object_id: int) -> None:
+    _set_members(edge, [(subject_id, ROLE_SUBJECT), (object_id, ROLE_OBJECT)])
+
+
+def _edges_of_type(db: Session, type_id: int) -> list[ObjectRelationships]:
+    return [rel for rel in (db.query(ObjectRelationships).filter_by(type_id=type_id)
+                            .order_by(ObjectRelationships.id)) if rel.is_edge]
+
+
 def update_relationship_type(db: Session, dataset_id: int, type_id: int, name: str | None = None,
                              symmetric: bool | None = None,
                              description: str | None = None) -> RelationshipTypes:
     """Rename or redeclare a type.
 
     Making a type symmetric rewrites its edges into canonical order (lower id first)
-    and drops the duplicates that creates (``A touches B`` and ``B touches A``).
+    and drops the duplicates that creates (``A touches B`` and ``B touches A``). Groups
+    have no direction and are left alone.
     """
     rel_type = get_relationship_type(db, dataset_id, type_id)
     if name is not None:
@@ -544,18 +576,14 @@ def update_relationship_type(db: Session, dataset_id: int, type_id: int, name: s
         rel_type.symmetric = bool(symmetric)
         if rel_type.symmetric:
             seen: set[tuple[int, int]] = set()
-            for edge in (db.query(ObjectRelationships)
-                         .filter_by(type_id=rel_type.id)
-                         .order_by(ObjectRelationships.id)):
+            for edge in _edges_of_type(db, rel_type.id):
                 pair = (min(edge.subject_id, edge.object_id), max(edge.subject_id, edge.object_id))
                 if pair in seen:
                     db.delete(edge)
                     continue
                 seen.add(pair)
-            db.flush()
-            for edge in db.query(ObjectRelationships).filter_by(type_id=rel_type.id):
                 if edge.subject_id > edge.object_id:
-                    edge.subject_id, edge.object_id = edge.object_id, edge.subject_id
+                    _set_ends(edge, *pair)
     db.flush()
     return rel_type
 
@@ -567,18 +595,20 @@ def merge_relationship_types(db: Session, dataset_id: int, source_id: int,
     target = get_relationship_type(db, dataset_id, target_id)
     if source.id == target.id:
         return target
-    existing = {(e.subject_id, e.object_id)
-                for e in db.query(ObjectRelationships).filter_by(type_id=target.id)}
-    for edge in db.query(ObjectRelationships).filter_by(type_id=source.id).all():
-        pair = (edge.subject_id, edge.object_id)
+    existing = {(e.subject_id, e.object_id) for e in _edges_of_type(db, target.id)}
+    for rel in db.query(ObjectRelationships).filter_by(type_id=source.id).all():
+        rel.type_id = target.id
+        if not rel.is_edge:
+            continue
+        pair = (rel.subject_id, rel.object_id)
         if target.symmetric:
             pair = (min(pair), max(pair))
         if pair in existing:
-            db.delete(edge)
+            db.delete(rel)
             continue
         existing.add(pair)
-        edge.type_id = target.id
-        edge.subject_id, edge.object_id = pair
+        if pair != (rel.subject_id, rel.object_id):
+            _set_ends(rel, *pair)
     db.flush()
     db.delete(source)
     db.flush()
@@ -586,7 +616,7 @@ def merge_relationship_types(db: Session, dataset_id: int, source_id: int,
 
 
 def delete_relationship_type(db: Session, dataset_id: int, type_id: int) -> int:
-    """Delete a type and all its edges. Returns how many edges went."""
+    """Delete a type and all its relationships. Returns how many went."""
     rel_type = get_relationship_type(db, dataset_id, type_id)
     count = db.query(ObjectRelationships).filter_by(type_id=rel_type.id).count()
     db.delete(rel_type)
@@ -595,17 +625,22 @@ def delete_relationship_type(db: Session, dataset_id: int, type_id: int) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Relationships
+# Relationships: edges and groups
 # ---------------------------------------------------------------------------
 
 def edge_state(edge: ObjectRelationships) -> dict:
-    """An edge as plain data, for the undo history and snapshots."""
+    """A relationship as plain data, for the undo history and snapshots.
+
+    ``members`` is the whole truth; ``subject_id`` / ``object_id`` repeat an edge's ends
+    (None for a group), which is the shape older history entries have.
+    """
     return {
         "id": edge.id,
         "dataset_id": edge.dataset_id,
         "type_id": edge.type_id,
         "subject_id": edge.subject_id,
         "object_id": edge.object_id,
+        "members": [{"contour_id": m.contour_id, "role": m.role} for m in edge.members],
         "source": edge.source,
         "status": edge.status,
         "model_key": edge.model_key,
@@ -615,9 +650,41 @@ def edge_state(edge: ObjectRelationships) -> dict:
     }
 
 
+def _state_members(state: dict) -> list[dict]:
+    """The members of a stored state; older states only had the two ends."""
+    if state.get("members"):
+        return state["members"]
+    return [{"contour_id": state["subject_id"], "role": ROLE_SUBJECT},
+            {"contour_id": state["object_id"], "role": ROLE_OBJECT}]
+
+
 def edge_to_dict(edge: ObjectRelationships) -> dict:
-    """An edge for API responses: its state plus the type's name."""
-    return {**edge_state(edge), "type": edge.type.name, "symmetric": bool(edge.type.symmetric)}
+    """A relationship for API responses: its state plus the type's name and its shape."""
+    return {**edge_state(edge), "type": edge.type.name, "symmetric": bool(edge.type.symmetric),
+            "kind": "edge" if edge.is_edge else "group"}
+
+
+def _find_edge(db: Session, type_id: int, subject_id: int, object_id: int,
+               exclude_id: int | None = None) -> ObjectRelationships | None:
+    subject = aliased(RelationshipMembers)
+    obj = aliased(RelationshipMembers)
+    sql = (db.query(ObjectRelationships)
+           .join(subject, and_(subject.relationship_id == ObjectRelationships.id,
+                               subject.contour_id == subject_id, subject.role == ROLE_SUBJECT))
+           .join(obj, and_(obj.relationship_id == ObjectRelationships.id,
+                           obj.contour_id == object_id, obj.role == ROLE_OBJECT))
+           .filter(ObjectRelationships.type_id == type_id))
+    if exclude_id is not None:
+        sql = sql.filter(ObjectRelationships.id != exclude_id)
+    return next((rel for rel in sql if rel.is_edge), None)
+
+
+def _type_for(db: Session, dataset_id: int, type_id: int | None, type_name: str | None,
+              username: str | None) -> RelationshipTypes:
+    if (type_id is None) == (type_name is None):
+        raise InvalidSceneGraphError("Name the relationship by exactly one of type_id or type_name.")
+    return (get_relationship_type(db, dataset_id, type_id) if type_id is not None
+            else ensure_relationship_type(db, dataset_id, type_name, username=username))
 
 
 def add_relationships(
@@ -633,19 +700,17 @@ def add_relationships(
         model_key: str | None = None,
         confidence: float | None = None,
 ) -> tuple[list[ObjectRelationships], list[dict]]:
-    """Connect ``subject`` to each of ``object_ids`` with one relationship.
+    """Connect ``subject`` to each of ``object_ids`` with one edge each.
 
     Selecting several objects fans out from the subject: A→B, A→C. Edges that already
-    exist are left alone. Name the type by id, or by name (created if new).
+    exist are left alone. Name the type by id, or by name (created if new). The objects
+    may lie on different images.
 
     Returns ``(edges, created_states)``: every requested edge (new or already there)
     and the states of the ones actually created, for the undo history.
     """
     _check_provenance(source, status)
-    if (type_id is None) == (type_name is None):
-        raise InvalidSceneGraphError("Name the relationship by exactly one of type_id or type_name.")
-    rel_type = (get_relationship_type(db, dataset_id, type_id) if type_id is not None
-                else ensure_relationship_type(db, dataset_id, type_name, username=username))
+    rel_type = _type_for(db, dataset_id, type_id, type_name, username)
     object_ids = [int(oid) for oid in object_ids]
     if not object_ids:
         raise InvalidSceneGraphError("A relationship needs at least one other object.")
@@ -658,18 +723,88 @@ def add_relationships(
         a, b = int(subject_id), object_id
         if rel_type.symmetric and a > b:
             a, b = b, a
-        edge = db.query(ObjectRelationships).filter_by(type_id=rel_type.id, subject_id=a,
-                                                       object_id=b).first()
+        edge = _find_edge(db, rel_type.id, a, b)
         if edge is None:
-            edge = ObjectRelationships(dataset_id=dataset_id, type_id=rel_type.id, subject_id=a,
-                                       object_id=b, source=source, status=status,
-                                       model_key=model_key, confidence=confidence,
+            edge = ObjectRelationships(dataset_id=dataset_id, type_id=rel_type.id, source=source,
+                                       status=status, model_key=model_key, confidence=confidence,
                                        author_username=username)
+            _set_ends(edge, a, b)
             db.add(edge)
             db.flush()
             created.append(edge_state(edge))
         edges.append(edge)
     return edges, created
+
+
+def add_group(
+        db: Session,
+        dataset_id: int,
+        contour_ids,
+        type_id: int | None = None,
+        type_name: str | None = None,
+        username: str | None = None,
+        source: str = SOURCE_USER,
+        status: str = STATUS_CONFIRMED,
+) -> tuple[ObjectRelationships, list[dict]]:
+    """Put two or more objects into one undirected group ("the same colony").
+
+    The objects may lie on any images of the dataset. A group of the same type with
+    exactly these members is reused rather than doubled.
+
+    Returns ``(group, created_states)`` for the undo history.
+    """
+    _check_provenance(source, status)
+    ids = list(dict.fromkeys(int(cid) for cid in contour_ids))
+    if len(ids) < 2:
+        raise InvalidSceneGraphError("A group needs at least two objects.")
+    rel_type = _type_for(db, dataset_id, type_id, type_name, username)
+    contours_in_dataset(db, dataset_id, ids)
+    wanted = sorted(ids)
+    member = aliased(RelationshipMembers)
+    candidates = (db.query(ObjectRelationships)
+                  .join(member, member.relationship_id == ObjectRelationships.id)
+                  .filter(ObjectRelationships.type_id == rel_type.id, member.contour_id == wanted[0])
+                  .all())
+    for rel in candidates:
+        if rel.is_group and sorted(rel.member_ids) == wanted:
+            return rel, []
+    group = ObjectRelationships(dataset_id=dataset_id, type_id=rel_type.id, source=source,
+                                status=status, author_username=username)
+    group.members = [RelationshipMembers(contour_id=cid, role=None) for cid in wanted]
+    db.add(group)
+    db.flush()
+    return group, [edge_state(group)]
+
+
+def remove_from_relationships(db: Session, dataset_id: int, contour_ids, type_id: int | None = None,
+                              type_name: str | None = None) -> tuple[list[dict], list[dict]]:
+    """Take objects out of every relationship (of one type, if given) they are part of.
+
+    An edge with one of them as an end goes; a group loses them and goes too once
+    fewer than two members are left.
+
+    Returns ``(deleted_states, changed_before_states)``: the relationships removed, and
+    the groups as they were before they lost members, for the undo history.
+    """
+    ids = {int(cid) for cid in contour_ids}
+    contours_in_dataset(db, dataset_id, ids)
+    type_filter = None
+    if type_id is not None or type_name is not None:
+        type_filter = _type_for(db, dataset_id, type_id, type_name, None).id
+    deleted, changed = [], []
+    for rel in relationships_of_contours(db, ids):
+        if type_filter is not None and rel.type_id != type_filter:
+            continue
+        before = edge_state(rel)
+        keep = [m for m in rel.members if m.contour_id not in ids]
+        if rel.is_edge or len(keep) < 2:
+            deleted.append(before)
+            db.delete(rel)
+        else:
+            _set_members(rel, [(m.contour_id, m.role) for m in keep])
+            changed.append(before)
+    db.flush()
+    return deleted, changed
 
 
 def get_relationship(db: Session, dataset_id: int, relationship_id: int) -> ObjectRelationships:
@@ -680,7 +815,7 @@ def get_relationship(db: Session, dataset_id: int, relationship_id: int) -> Obje
 
 
 def delete_relationships(db: Session, dataset_id: int, relationship_ids) -> list[dict]:
-    """Delete edges by id. Returns their states for the undo history."""
+    """Delete relationships by id. Returns their states for the undo history."""
     deleted = []
     for relationship_id in relationship_ids:
         edge = get_relationship(db, dataset_id, int(relationship_id))
@@ -692,7 +827,7 @@ def delete_relationships(db: Session, dataset_id: int, relationship_ids) -> list
 
 def confirm_relationships(db: Session, dataset_id: int, relationship_ids,
                           username: str | None) -> list[ObjectRelationships]:
-    """Accept suggested edges."""
+    """Accept suggested relationships."""
     edges = [get_relationship(db, dataset_id, int(rid)) for rid in relationship_ids]
     for edge in edges:
         if edge.status != STATUS_CONFIRMED:
@@ -703,38 +838,59 @@ def confirm_relationships(db: Session, dataset_id: int, relationship_ids,
 
 
 def restore_edge(db: Session, state: dict) -> bool:
-    """Re-insert an edge under its original id. False when it cannot come back
-    (already there, or its type or one of its ends is gone)."""
-    if db.query(ObjectRelationships.id).filter_by(id=state["id"]).first() is not None:
-        return False
+    """Bring a relationship back as it was in ``state``, under its original id.
+
+    If the row is still there (its objects were deleted, which removes only their
+    member rows), the missing members are put back. False when it cannot come back:
+    its type is gone, fewer than two of its objects exist, or an edge between the same
+    ends now exists under another id.
+    """
     if db.query(RelationshipTypes.id).filter_by(id=state["type_id"]).first() is None:
         return False
-    ends = {state["subject_id"], state["object_id"]}
-    if db.query(Contours.id).filter(Contours.id.in_(ends)).count() != len(ends):
+    members = _state_members(state)
+    ids = [m["contour_id"] for m in members]
+    alive = {cid for (cid,) in db.query(Contours.id).filter(Contours.id.in_(ids))}
+    members = [m for m in members if m["contour_id"] in alive]
+    is_edge = any(m["role"] for m in _state_members(state))
+    if len(members) < 2 or (is_edge and len(members) != 2):
         return False
-    if db.query(ObjectRelationships.id).filter_by(
-            type_id=state["type_id"], subject_id=state["subject_id"],
-            object_id=state["object_id"]).first() is not None:
-        return False
+    existing = db.get(ObjectRelationships, state["id"])
+    if existing is not None:
+        have = set(existing.member_ids)
+        for m in members:
+            if m["contour_id"] not in have:
+                existing.members.append(RelationshipMembers(contour_id=m["contour_id"], role=m["role"]))
+        db.flush()
+        return True
+    if is_edge:
+        ends = {m["role"]: m["contour_id"] for m in members}
+        if _find_edge(db, state["type_id"], ends.get(ROLE_SUBJECT), ends.get(ROLE_OBJECT)) is not None:
+            return False
     from datetime import datetime
-    fields = dict(state)
+    fields = {k: v for k, v in state.items() if k not in ("members", "subject_id", "object_id")}
     fields["created_at"] = (datetime.fromisoformat(state["created_at"])
                             if state.get("created_at") else None)
-    db.add(ObjectRelationships(**fields))
+    rel = ObjectRelationships(**fields)
+    rel.members = [RelationshipMembers(contour_id=m["contour_id"], role=m["role"]) for m in members]
+    db.add(rel)
     db.flush()
     return True
 
 
 def relationships_of_contours(db: Session, contour_ids) -> list[ObjectRelationships]:
-    """Every edge with at least one end among ``contour_ids``."""
+    """Every complete relationship (edge with both ends, group of two or more) with at
+    least one member among ``contour_ids``."""
     ids = list(contour_ids)
     if not ids:
         return []
-    return (db.query(ObjectRelationships)
-            .filter((ObjectRelationships.subject_id.in_(ids))
-                    | (ObjectRelationships.object_id.in_(ids)))
+    member = aliased(RelationshipMembers)
+    rows = (db.query(ObjectRelationships)
+            .join(member, member.relationship_id == ObjectRelationships.id)
+            .filter(member.contour_id.in_(ids))
             .order_by(ObjectRelationships.id)
+            .distinct()
             .all())
+    return [rel for rel in rows if rel.complete]
 
 
 # ---------------------------------------------------------------------------
@@ -755,7 +911,7 @@ def transfer(db: Session, dataset_id: int, from_ids, to_id: int,
 
     Attributes the target already has are kept; missing ones are filled from the
     sources in the order given. Moved edges that would become self-loops or
-    duplicates are dropped.
+    duplicates are dropped; a group keeps the survivor once.
     """
     from_ids = [int(fid) for fid in from_ids if int(fid) != int(to_id)]
     contours_in_dataset(db, dataset_id, [*from_ids, to_id])
@@ -774,22 +930,25 @@ def transfer(db: Session, dataset_id: int, from_ids, to_id: int,
 
     moved = dropped = 0
     if move_relationships and from_ids:
-        for edge in relationships_of_contours(db, from_ids):
-            subject = to_id if edge.subject_id in from_ids else edge.subject_id
-            obj = to_id if edge.object_id in from_ids else edge.object_id
-            if edge.type.symmetric and subject > obj:
-                subject, obj = obj, subject
-            duplicate = db.query(ObjectRelationships.id).filter(
-                ObjectRelationships.type_id == edge.type_id,
-                ObjectRelationships.subject_id == subject,
-                ObjectRelationships.object_id == obj,
-                ObjectRelationships.id != edge.id,
-            ).first()
-            if subject == obj or duplicate is not None:
-                db.delete(edge)
-                dropped += 1
-                continue
-            edge.subject_id, edge.object_id = subject, obj
+        absorbed = set(from_ids)
+        for rel in relationships_of_contours(db, from_ids):
+            if rel.is_edge:
+                subject = to_id if rel.subject_id in absorbed else rel.subject_id
+                obj = to_id if rel.object_id in absorbed else rel.object_id
+                if rel.type.symmetric and subject > obj:
+                    subject, obj = obj, subject
+                if subject == obj or _find_edge(db, rel.type_id, subject, obj, exclude_id=rel.id):
+                    db.delete(rel)
+                    dropped += 1
+                    continue
+                _set_ends(rel, subject, obj)
+            else:
+                members = list(dict.fromkeys(to_id if cid in absorbed else cid for cid in rel.member_ids))
+                if len(members) < 2:
+                    db.delete(rel)
+                    dropped += 1
+                    continue
+                _set_members(rel, [(cid, None) for cid in members])
             moved += 1
     db.flush()
     return {"attributes_copied": copied, "relationships_moved": moved,
@@ -856,20 +1015,36 @@ def relationship_columns(db: Session, dataset_id: int,
 
     Two columns per relationship type: ``<name>`` lists the objects this one points to,
     ``<name>_of`` the objects pointing to it (a symmetric type has just ``<name>``, with
-    both directions). Ids are ``;``-separated so the cell stays one CSV field.
+    both directions). A type used for groups also gets ``<name>_group``: the ids of the
+    groups the object is in, which is the id it shares with the other members, e.g. the
+    same colony on every survey image. Ids are ``;``-separated so the cell stays one CSV
+    field.
     """
     types = list_relationship_types(db, dataset_id)
+    grouped_types = {
+        type_id for (type_id,) in (
+            db.query(ObjectRelationships.type_id)
+            .join(RelationshipMembers, RelationshipMembers.relationship_id == ObjectRelationships.id)
+            .filter(ObjectRelationships.dataset_id == dataset_id, RelationshipMembers.role.is_(None))
+            .distinct())
+    }
     columns = []
     for rel_type in types:
         columns.append(rel_type.name)
         if not rel_type.symmetric:
             columns.append(f"{rel_type.name}_of")
+        if rel_type.id in grouped_types:
+            columns.append(f"{rel_type.name}_group")
     out: dict[int, dict[str, list[int]]] = defaultdict(lambda: defaultdict(list))
     ids = set(contour_ids)
     for edge in relationships_of_contours(db, ids):
         if edge.status != STATUS_CONFIRMED:
             continue
         name, symmetric = edge.type.name, edge.type.symmetric
+        if edge.is_group:
+            for member_id in ids.intersection(edge.member_ids):
+                out[member_id][f"{name}_group"].append(edge.id)
+            continue
         if edge.subject_id in ids:
             out[edge.subject_id][name].append(edge.object_id)
         if edge.object_id in ids:
@@ -931,16 +1106,18 @@ def image_scene_graph(db: Session, image_id: int) -> dict:
     edges = [{"type": "part_of", "subject_id": contour.id, "object_id": contour.parent_id,
               "builtin": True}
              for contour, _ in contours if contour.parent_id is not None]
+    groups = []
     for edge in relationships_of_contours(db, ids):
         entry = edge_to_dict(edge)
         entry["builtin"] = False
-        entry["foreign_ends"] = [end for end in (edge.subject_id, edge.object_id)
-                                 if end not in on_image]
-        edges.append(entry)
+        entry["foreign_ends"] = [end for end in edge.member_ids if end not in on_image]
+        (edges if edge.is_edge else groups).append(entry)
 
     return {
         "scene": {"image_id": image.id, "dataset_id": image.dataset_id,
                   "file_name": image.file_name, "metadata": get_metadata(db, image.id)},
         "objects": objects,
         "relationships": edges,
+        # Undirected groups touching this image (members may be on other images).
+        "groups": groups,
     }

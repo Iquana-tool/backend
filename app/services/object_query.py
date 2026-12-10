@@ -351,19 +351,37 @@ def _status_filter(db: Session, dataset_id: int, condition: Condition):
 
 
 def _related_filter(db: Session, dataset_id: int, condition: RelatedCondition):
+    """The object takes part in a relationship of the type (optionally with an object of
+    some label at another end).
+
+    For an edge the direction counts: ``out`` = the object is its subject, ``in`` = its
+    object. A group (members without roles) has no direction, so it matches any.
+    """
+    from app.database.scene_graph import ROLE_OBJECT, ROLE_SUBJECT, RelationshipMembers
+
     rel_type = graph_db.find_relationship_type(db, dataset_id, condition.type)
     if rel_type is None:
         raise InvalidSceneGraphError(f"This dataset has no relationship '{condition.type}'.")
+    rel = ObjectRelationships
+    mine = aliased(RelationshipMembers)
+    theirs = aliased(RelationshipMembers)
     other = aliased(Contours)
-    edge = ObjectRelationships
-    outgoing = and_(edge.subject_id == Contours.id, other.id == edge.object_id)
-    incoming = and_(edge.object_id == Contours.id, other.id == edge.subject_id)
-    direction = ("any" if rel_type.symmetric else condition.direction)
-    ends = {"out": outgoing, "in": incoming, "any": or_(outgoing, incoming)}[direction]
-    row = select(edge.id).where(edge.type_id == rel_type.id, edge.status == STATUS_CONFIRMED, ends)
+    direction = "any" if rel_type.symmetric else condition.direction
+    roles = {"out": (ROLE_SUBJECT, ROLE_OBJECT), "in": (ROLE_OBJECT, ROLE_SUBJECT)}.get(direction)
+    row = (
+        select(rel.id)
+        .join(mine, mine.relationship_id == rel.id)
+        .join(theirs, theirs.relationship_id == rel.id)
+        .join(other, other.id == theirs.contour_id)
+        .where(rel.type_id == rel_type.id, rel.status == STATUS_CONFIRMED,
+               mine.contour_id == Contours.id, theirs.contour_id != Contours.id)
+    )
+    if roles is not None:
+        row = row.where(or_(mine.role.is_(None), mine.role == roles[0]),
+                        or_(theirs.role.is_(None), theirs.role == roles[1]))
     if condition.label_id is not None:
         row = row.where(other.label_id == condition.label_id)
-    clause = exists(row)
+    clause = exists(row.correlate(Contours))
     return ~clause if condition.negate else clause
 
 

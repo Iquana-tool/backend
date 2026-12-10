@@ -217,3 +217,51 @@ def test_schema_from_models_is_refused_once_alembic_manages_the_database(pg_engi
 
     with pytest.raises(RuntimeError, match="managed by Alembic"):
         build_schema_from_models(pg_engine)
+
+
+def _insert(connection, table: str, **values) -> int:
+    """Insert a row, filling every other NOT NULL column without a default with a dummy
+    of its type, so the test does not depend on the table's full shape at a revision."""
+    dummies = {"integer": 0, "bigint": 0, "double precision": 0.0, "real": 0.0, "boolean": False,
+               "json": "{}", "jsonb": "{}", "timestamp without time zone": "2026-01-01",
+               "timestamp with time zone": "2026-01-01", "date": "2026-01-01"}
+    for name, data_type in connection.execute(text(
+            "SELECT column_name, data_type FROM information_schema.columns WHERE table_name = :t "
+            "AND is_nullable = 'NO' AND column_default IS NULL"), {"t": table}):
+        values.setdefault(name, dummies.get(data_type, "x"))
+    columns = ", ".join(f'"{name}"' for name in values)
+    params = ", ".join(f":{name}" for name in values)
+    has_id = connection.execute(text(
+        "SELECT 1 FROM information_schema.columns WHERE table_name = :t AND column_name = 'id'"),
+        {"t": table}).first() is not None
+    returning = " RETURNING id" if has_id and "id" not in values else ""
+    row = connection.execute(text(f"INSERT INTO {table} ({columns}) VALUES ({params}){returning}"), values)
+    return values.get("id") or (row.scalar() if returning else None)
+
+
+def test_edges_move_into_relationships_with_their_ids(pg_engine):
+    with pg_engine.begin() as connection:
+        command.upgrade(alembic_config(connection), "0022")
+        _insert(connection, "users", username="alice", hashed_password="x")
+        dataset = _insert(connection, "datasets", name="Reef", dataset_type="image",
+                          folder_path="/tmp/reef", created_by="alice")
+        image = _insert(connection, "images", dataset_id=dataset, file_name="a.png")
+        mask = _insert(connection, "masks", image_id=image)
+        a, b = (_insert(connection, "contours", mask_id=mask, x="[0]", y="[0]") for _ in range(2))
+        rel_type = _insert(connection, "relationship_types", dataset_id=dataset, name="attached_to")
+        _insert(connection, "object_relationships", id=41, dataset_id=dataset, type_id=rel_type,
+                subject_id=a, object_id=b, source="user", status="confirmed")
+        command.upgrade(alembic_config(connection), "head")
+
+        assert connection.execute(text("SELECT id, type_id FROM relationships")).all() == [(41, rel_type)]
+        assert sorted(connection.execute(text(
+            "SELECT contour_id, role FROM relationship_members WHERE relationship_id = 41")).all()) == \
+            sorted([(a, "subject"), (b, "object")])
+        # New rows continue after the copied ids.
+        new_id = _insert(connection, "relationships", dataset_id=dataset, type_id=rel_type,
+                         source="user", status="confirmed")
+        assert new_id > 41
+
+        command.downgrade(alembic_config(connection), "0022")
+        assert connection.execute(text(
+            "SELECT id, subject_id, object_id FROM object_relationships")).all() == [(41, a, b)]
