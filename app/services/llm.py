@@ -181,6 +181,21 @@ def _tokens(usage: Any) -> tuple[int | None, int | None]:
     return prompt, completion
 
 
+def _failure_usage(exc: Exception) -> Any:
+    """The tokens a failed call still used, so its cost is counted.
+
+    Instructor reports them in two places: ``total_usage`` after retries, and the last
+    completion's ``usage`` when an answer was cut short (``IncompleteOutputException``, the
+    provider's output limit), which has no ``total_usage``. A provider bills such a call, so
+    it must not count as free.
+    """
+    usage = getattr(exc, "total_usage", None)
+    if any(tokens for tokens in _tokens(usage)):
+        return usage
+    fallback = getattr(getattr(exc, "last_completion", None), "usage", None)
+    return fallback if fallback is not None else usage
+
+
 def _cost(model: str, input_tokens: int | None, output_tokens: int | None) -> float | None:
     if input_tokens is None and output_tokens is None:
         return None
@@ -278,7 +293,7 @@ def structured(config: LlmConfig, db: Session, *, username: str | None, feature:
         raise
     except Exception as exc:  # noqa: BLE001 - normalise any provider error
         error = exc
-        usage = getattr(exc, "total_usage", None)
+        usage = _failure_usage(exc)
         logger.warning("LLM call for %s failed: %s", feature, _redact(str(exc), config.api_key))
     duration_ms = int((time.monotonic() - started) * 1000)
 
