@@ -57,6 +57,8 @@ Rules:
 
 PROMPT = llm.Prompt(name="label_space", system=_SYSTEM_PROMPT)
 
+PROMPT = llm.Prompt(name="label_space", system=_SYSTEM_PROMPT)
+
 
 def _count(labels: list[DraftLabel]) -> int:
     return sum(1 + _count(child.children) for child in labels) if labels else 0
