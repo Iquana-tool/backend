@@ -229,6 +229,37 @@ def test_openai_models_get_a_json_schema_and_others_fall_back_when_tools_are_ref
     assert modes[-1] == "json_schema"  # remembered: no second refusal
 
 
+def test_an_answer_cut_short_at_the_output_limit_still_counts_its_tokens_and_cost(ctx):
+    from instructor.core.exceptions import IncompleteOutputException
+
+    def cut_short(_kwargs):
+        completion = SimpleNamespace(usage=SimpleNamespace(prompt_tokens=1200, completion_tokens=4096))
+        raise IncompleteOutputException(last_completion=completion)
+
+    ctx["monkeypatch"].setattr(llm, "_send", cut_short)
+    with pytest.raises(HTTPException):
+        ctx["call"]("solo")
+
+    [row] = _calls(ctx)
+    assert (row.succeeded, row.input_tokens, row.output_tokens) == (False, 1200, 4096)
+    assert row.cost_usd and row.cost_usd > 0
+
+
+def test_retries_report_their_total_ahead_of_the_last_completion(ctx):
+    def retried(_kwargs):
+        error = RuntimeError("gave up after 3 attempts")
+        error.total_usage = SimpleNamespace(prompt_tokens=3000, completion_tokens=900)
+        error.last_completion = SimpleNamespace(usage=SimpleNamespace(prompt_tokens=1000, completion_tokens=300))
+        raise error
+
+    ctx["monkeypatch"].setattr(llm, "_send", retried)
+    with pytest.raises(HTTPException):
+        ctx["call"]("solo")
+
+    [row] = _calls(ctx)
+    assert (row.input_tokens, row.output_tokens) == (3000, 900)
+
+
 def test_a_model_without_a_price_is_logged_without_a_cost(ctx):
     session = ctx["Session"]()
     session.query(Credentials).filter_by(username="bob").one().model = "hosted_vllm/our-own-model"
