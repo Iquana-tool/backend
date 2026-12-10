@@ -384,8 +384,10 @@ def _flat_names(labels: list[DraftLabel]) -> list[str]:
     return [name for label in labels for name in [label.name, *_flat_names(label.children)]]
 
 
-def _metadata_keys(db: Session, dataset_id: int) -> set[str]:
-    return {key for (key,) in db.query(DatasetMetadataKeys.key).filter_by(dataset_id=dataset_id).all()}
+def _metadata_keys(db: Session, dataset_id: int) -> dict[str, str]:
+    """The dataset's metadata keys and their value types."""
+    rows = db.query(DatasetMetadataKeys.key, DatasetMetadataKeys.value_type).filter_by(dataset_id=dataset_id)
+    return dict(rows.all())
 
 
 def _applied(db: Session, dataset: Datasets, proposal: SetupProposal, checks) -> AppliedState:
