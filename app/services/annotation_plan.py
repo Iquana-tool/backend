@@ -14,6 +14,7 @@ the measurement ``needs_metadata``: the user can still add the column.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from iquana_toolbox.quantification import list_metrics
@@ -38,6 +39,7 @@ from app.services import derived_metrics as derived
 from app.services import llm
 from app.services.ai_services.label_space import LABEL_RULES, _count, _depth
 from app.services.credentials import LlmConfig
+from app.services.metadata_types import GROUPABLE_TYPES
 
 _SYSTEM_PROMPT = """You help people prepare the annotation of an image dataset.
 The user describes what the data is, where it comes from and what they want to achieve.
@@ -105,8 +107,13 @@ def _index(labels: list[DraftLabel]) -> dict[str, _Node]:
     return nodes
 
 
+def _find_attribute(node: _Node, name: str):
+    return next((attribute for attribute in node.label.attributes
+                 if attribute.name.strip().lower() == name.strip().lower()), None)
+
+
 def _has_attribute(node: _Node, name: str) -> bool:
-    return any(attribute.name.strip().lower() == name.strip().lower() for attribute in node.label.attributes)
+    return _find_attribute(node, name) is not None
 
 
 def _catalog() -> dict[str, dict]:
@@ -183,10 +190,12 @@ def reference_problems(plan: PlanDraft, metrics: dict[str, dict], *,
 # -- Status and compilation ----------------------------------------------------------
 
 def _slug(name: str) -> str:
-    slug = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
-    if not slug or not slug[0].isalpha():
+    slug = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")[:40]
+    # Not a digit first, nor a prefix the export reserves (meta_, attr_, rel_): no
+    # numeric suffix would ever make such a key free.
+    if not slug or not slug[0].isalpha() or slug.startswith(derived._RESERVED_PREFIXES):
         slug = f"m_{slug}"
-    return slug[:40]
+    return slug
 
 
 def _unique_key(name: str, taken: set[str]) -> str:
@@ -229,12 +238,17 @@ def _metric_keys(quantity) -> list[str]:
     return []
 
 
-def check(plan: PlanDraft, metadata_keys: set[str], metrics: dict[str, dict] | None = None) -> list[MeasurementCheck]:
-    """Status, notes and compiled form of each measurement, in order."""
+def check(plan: PlanDraft, metadata_types: Mapping[str, str],
+          metrics: dict[str, dict] | None = None) -> list[MeasurementCheck]:
+    """Status, notes and compiled form of each measurement, in order.
+
+    ``metadata_types`` maps each image-metadata key the data has to its value type. Only a
+    category or a yes/no value can be a grouping, as the quantification summary insists.
+    """
     metrics = metrics or _catalog()
     nodes = _index(plan.labels)
     label_ids = {name: index + 1 for index, name in enumerate(nodes)}
-    metadata = {key.strip().lower() for key in metadata_keys}
+    metadata = {key.strip().lower(): value_type for key, value_type in metadata_types.items()}
     taken: set[str] = set()
     results: list[MeasurementCheck] = []
 
@@ -247,11 +261,20 @@ def check(plan: PlanDraft, metadata_keys: set[str], metrics: dict[str, dict] | N
 
         notes: list[str] = []
         missing: list[str] = []
+        ungroupable: list[str] = []
         for key in measurement.group_by:
-            is_attribute = any(_has_attribute(node, key)
-                               for node in [subject, *(nodes[a] for a in subject.ancestors)])
-            if not is_attribute and key.strip().lower() not in metadata:
+            attribute = next(filter(None, (_find_attribute(node, key)
+                                           for node in [subject, *(nodes[a] for a in subject.ancestors)])), None)
+            value_type = attribute.value_type if attribute else metadata.get(key.strip().lower())
+            if value_type is None:
                 missing.append(key)
+            elif value_type not in GROUPABLE_TYPES:
+                kind = "attribute" if attribute else "metadata column"
+                ungroupable.append(f"'{key}' is a {value_type} {kind}, which has too many distinct values "
+                                   f"to group by. Group by a category or a yes/no value instead.")
+        if ungroupable:
+            results.append(MeasurementCheck(status="not_supported", problems=ungroupable))
+            continue
 
         quantity = measurement.quantity
         compiled = CompiledMeasurement(metrics=sorted(set(_metric_keys(quantity))))
@@ -323,7 +346,7 @@ def _plan(config: LlmConfig, db: Session, username: str | None, feature: str,
         messages=messages, dataset_id=request.dataset_id, model=request.model,
         context={"metrics": metrics, "max_depth": request.max_depth, "max_labels": request.max_labels})
     return AnnotationPlanResponse(
-        plan=plan, checks=check(plan, {column.key for column in request.metadata}, metrics))
+        plan=plan, checks=check(plan, {column.key: column.value_type for column in request.metadata}, metrics))
 
 
 def propose(config: LlmConfig, db: Session, username: str | None,
