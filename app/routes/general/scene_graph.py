@@ -34,7 +34,11 @@ from app.schemas.permissions import Permission
 from app.services.database_access import annotation_history as history_db
 from app.services.database_access import scene_graph as graph_db
 from app.services.label_to_attribute import convert_labels_to_attribute
-from app.services.object_query import ObjectQuery, run_query
+from app.services import llm, object_query_llm
+from app.services.object_query import ObjectQuery, match_images, query_page, run_query
+from app.services.object_query_llm import TranslateRequest, TranslateResponse
+from app.services.object_sort import ObjectSort
+from app.services import object_sort
 from app.services.permissions import ensure_permission, require
 
 router = APIRouter(prefix="/scene-graph", tags=["scene graph"])
@@ -425,6 +429,77 @@ async def delete_relationships(
     return {"success": True, "deleted": [state["id"] for state in deleted]}
 
 
+class GroupCreate(BaseModel):
+    contour_ids: list[int] = Field(..., min_length=2, max_length=1000)
+    extend: bool = Field(False, description="The first object starts a link: join the group of this "
+                                            "type it is already in, if exactly one.")
+    type_id: int | None = None
+    type_name: str | None = None
+
+
+class RelationshipRemoval(BaseModel):
+    contour_ids: list[int] = Field(..., min_length=1, max_length=5000)
+    type_id: int | None = None
+    type_name: str | None = None
+
+
+@router.post("/dataset/{dataset_id}/groups")
+async def add_group(
+        dataset_id: int,
+        body: GroupCreate,
+        db: Session = Depends(get_session),
+        user: AuthenticatedUser = Depends(require(Permission.ANNOTATION_CREATE)),
+):
+    """Put two or more objects, on any images of the dataset, into one undirected group
+    of a relationship type ("same_colony"). A group with exactly these members is reused.
+    Its id is what the members share in the export (``<type>_group``)."""
+    # Growing someone else's group edits it, which needs ``annotation.edit_any`` as
+    # removing from it does; making a new group only needs ``annotation.create``.
+    may_change_others = user.has_permission(dataset_id, Permission.ANNOTATION_EDIT_ANY)
+    with _graph_errors(db):
+        try:
+            group, changes = graph_db.add_group(db, dataset_id, body.contour_ids, type_id=body.type_id,
+                                                type_name=body.type_name, username=user.username,
+                                                extend=body.extend, may_change_others=may_change_others)
+        except PermissionError as exc:
+            db.rollback()
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
+        result = graph_db.edge_to_dict(group)
+    db.commit()
+    # A grown group is recorded as replaced (old state deleted, new created), so undo
+    # brings its old membership back.
+    created, deleted = (changes[-1:], changes[:1]) if len(changes) == 2 else (changes, [])
+    history_db.record_relationship_changes(db, user.username, created=created, deleted=deleted)
+    return {"success": True, "group": result, "created": bool(changes)}
+
+
+@router.post("/dataset/{dataset_id}/relationships/remove")
+async def remove_from_relationships(
+        dataset_id: int,
+        body: RelationshipRemoval,
+        db: Session = Depends(get_session),
+        user: AuthenticatedUser = Depends(require(Permission.ANNOTATION_EDIT_OWN)),
+):
+    """Take objects out of their relationships (of one type, if named): edges with one of
+    them as an end go, groups lose them (and go once fewer than two members are left).
+    Changing someone else's relationships needs ``annotation.edit_any``."""
+    with _graph_errors(db):
+        if not user.has_permission(dataset_id, Permission.ANNOTATION_EDIT_ANY):
+            graph_db.contours_in_dataset(db, dataset_id, body.contour_ids)
+            authors = {rel.author_username for rel in graph_db.relationships_of_contours(db, body.contour_ids)}
+            if authors - {None, user.username}:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                                    detail="Some of these relationships were made by someone else.")
+        deleted, changed = graph_db.remove_from_relationships(
+            db, dataset_id, body.contour_ids, type_id=body.type_id, type_name=body.type_name)
+        after = [graph_db.edge_state(db.get(ObjectRelationships, state["id"])) for state in changed]
+    db.commit()
+    # A group that lost members is recorded as replaced: undo brings the old membership back.
+    history_db.record_relationship_changes(db, user.username, created=after, deleted=[*deleted, *changed])
+    return {"success": True, "deleted": [state["id"] for state in deleted],
+            "changed": [state["id"] for state in changed]}
+
+
 @router.post("/dataset/{dataset_id}/relationships/confirm")
 async def confirm_relationships(
         dataset_id: int,
@@ -513,6 +588,136 @@ async def query_objects(
     return {"success": True, "count": len(df), "scale_status": df.attrs["scale_status"],
             "columns": list(df.columns),
             "rows": df.astype(object).where(df.notna(), None).to_dict(orient="records")}
+
+
+class ObjectPageRequest(BaseModel):
+    query: ObjectQuery = Field(default_factory=ObjectQuery)
+    sort: ObjectSort = Field(default_factory=ObjectSort)
+    include_index: bool = Field(False, description="Also return every match (id, label, image, "
+                                                    "mask) in grid order, e.g. to select them all.")
+    limit: int = Field(default=60, ge=1, le=500)
+    offset: int = Field(default=0, ge=0)
+
+
+@router.get("/dataset/{dataset_id}/objects/sort-options")
+async def object_sort_options(
+        dataset_id: int,
+        user: AuthenticatedUser = Depends(require(Permission.ANNOTATION_READ)),
+):
+    """How the object grid can be ordered: by image, by a measurement, or by the review
+    queue's methods for objects (hierarchy, confidence, uncertainty...)."""
+    return {"success": True, "options": object_sort.options()}
+
+
+@router.post("/dataset/{dataset_id}/objects/page")
+async def query_objects_page(
+        dataset_id: int,
+        body: ObjectPageRequest,
+        db: Session = Depends(get_session),
+        user: AuthenticatedUser = Depends(require(Permission.ANNOTATION_READ)),
+):
+    """One page of the objects matching a query, for the data manager's object grid.
+
+    ``total`` counts every match; ``label_counts`` counts the matches per label as if the
+    query named no label, so each label chip can say what choosing it would show. Each
+    item carries its image, bounding box (image pixels), a ``crop_version`` for the crop
+    URL (``/contours/{id}/crop?v=``) and its values from the export table (metrics in
+    ``units``, ``attr_*``, ``meta_*``, ``rel_*``, derived metrics).
+    """
+    with _graph_errors(db):
+        page = query_page(db, dataset_id, body.query, body.limit, body.offset, body.sort,
+                          include_index=body.include_index)
+    return {"success": True, **page}
+
+
+class ObjectCropsRequest(BaseModel):
+    ids: list[int] = Field(..., max_length=500)
+    size: int = Field(default=256, ge=32, le=768)
+    pad: float = Field(default=0.15, ge=0.0, le=2.0)
+    colors: dict[int, str] = Field(default_factory=dict,
+                                   description="Outline colour per object id; default: the label's.")
+    children: bool = True
+
+
+@router.post("/dataset/{dataset_id}/images/match")
+async def match_images_route(
+        dataset_id: int,
+        body: ObjectQuery,
+        db: Session = Depends(get_session),
+        user: AuthenticatedUser = Depends(require(Permission.ANNOTATION_READ)),
+):
+    """The ids of the images an object query selects, for the data manager's image grid.
+
+    Image conditions (metadata, workflow status) select images directly; object
+    conditions select the images holding at least one matching object. With labels in
+    the query, the images holding a matching object of those labels. Also the objects
+    per label (``label_counts``), for the label chips.
+    """
+    with _graph_errors(db):
+        result = match_images(db, dataset_id, body)
+    return {"success": True, **result}
+
+
+@router.post("/dataset/{dataset_id}/objects/crops")
+async def stream_object_crops(
+        dataset_id: int,
+        body: ObjectCropsRequest,
+        db: Session = Depends(get_session),
+        user: AuthenticatedUser = Depends(require(Permission.ANNOTATION_READ)),
+):
+    """The crops of many objects as one streamed response, each sent as soon as it exists.
+
+    Newline-delimited JSON, one line per object in the order they finish:
+    ``{"id", "src": "data:image/webp;base64,..."}`` or ``{"id", "error"}``. For a grid this
+    beats one request per crop: one access check, two queries for all of them, rendering
+    in parallel on the server, and no browser limit of six requests at a time. Objects of
+    other datasets come back as errors. Single crops: ``GET /contours/{id}/crop``.
+    """
+    import base64
+    import json
+
+    from app.services import object_crops
+
+    try:
+        colours = {cid: object_crops.normalise_colour(c) for cid, c in body.colors.items()}
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+    ids = list(dict.fromkeys(body.ids))
+    jobs = object_crops.plan_crops(db, ids, size=body.size, pad=body.pad, colours=colours,
+                                   children=body.children, dataset_id=dataset_id)
+    db.close()  # Rendering needs no database; do not hold a connection while streaming.
+
+    def lines():
+        for missing in (cid for cid in ids if cid not in jobs):
+            yield json.dumps({"id": missing, "error": "No such object in this dataset."}) + "\n"
+        for job, result in object_crops.render_many(list(jobs.values())):
+            if isinstance(result, Exception):
+                yield json.dumps({"id": job.contour_id, "error": str(result)}) + "\n"
+            else:
+                data = base64.b64encode(result.read_bytes()).decode("ascii")
+                yield json.dumps({"id": job.contour_id, "src": f"data:image/webp;base64,{data}"}) + "\n"
+
+    return StreamingResponse(lines(), media_type="application/x-ndjson",
+                             headers={"Cache-Control": "no-store"})
+
+
+@router.post("/dataset/{dataset_id}/objects/translate", response_model=TranslateResponse)
+def translate_object_query(
+        dataset_id: int,
+        body: TranslateRequest,
+        db: Session = Depends(get_session),
+        user: AuthenticatedUser = Depends(require(Permission.ANNOTATION_READ)),
+):
+    """A sentence ("coral fragments of species X with at least 50 polyps") as an object
+    query, with a one-line paraphrase and notes on what it could not express.
+
+    Nothing is run: the caller shows the query as editable filters and runs it with
+    ``/objects/page``. The LLM sees the dataset's vocabulary (label, attribute, metadata,
+    metric and relationship names, some values), never an image. 403 when the dataset
+    has LLM assistants switched off. Plain ``def``: the LLM call blocks.
+    """
+    config = llm.resolve(user, db, dataset_id)
+    return object_query_llm.translate(config, db, user.username, dataset_id, body)
 
 
 @router.post("/dataset/{dataset_id}/labels/convert-to-attribute")

@@ -1,7 +1,9 @@
 from logging import getLogger
 
 from fastapi import APIRouter
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Query, status
+from fastapi.responses import FileResponse
+from starlette.concurrency import run_in_threadpool
 from iquana_toolbox.schemas.database.contours import Contour
 from sqlalchemy.orm import Session
 
@@ -11,6 +13,7 @@ from app.schemas.auth_user import AuthenticatedUser
 from app.schemas.permissions import Permission
 from app.services.database_access import annotation_history as history_db
 from app.services.database_access import contours as contours_db
+from app.services import object_crops
 from app.services.permissions import ensure_permission_for, require
 
 router = APIRouter(prefix="/contours", tags=["contours"])
@@ -52,6 +55,42 @@ async def get_contour(
         }
     except KeyError:
         raise HTTPException(status_code=404, detail="Contour not found.")
+
+
+@router.get("/{contour_id}/crop")
+async def get_contour_crop(
+        contour_id: int,
+        size: int = Query(256, ge=32, le=768),
+        pad: float = Query(0.15, ge=0.0, le=2.0),
+        color: str | None = Query(None, description="The object's outline colour, e.g. 3b82f6; "
+                                                    "default: the label's palette colour."),
+        children: bool = Query(True, description="Also draw the outlines of its children."),
+        v: str | None = Query(None, description="The crop_version of the object page; only "
+                                                "makes the URL change when the crop does."),
+        db: Session = Depends(get_session),
+        user: AuthenticatedUser = Depends(require(Permission.ANNOTATION_READ, "contour_id")),
+):
+    """A square picture of one object, its outline drawn in, as WebP.
+
+    Cut from the full-resolution image (or from the thumbnail when that has pixels
+    enough), with ``pad`` times the object's size as margin on each side. Rendered once
+    and kept on disk; see ``app.services.object_crops``.
+    """
+    try:
+        colour = object_crops.normalise_colour(color)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+    try:
+        job = object_crops.plan_crop(db, contour_id, size=size, pad=pad, colour=colour,
+                                     children=children)
+        path = await run_in_threadpool(object_crops.render, job)
+    except object_crops.ObjectCropError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+    # Versioned URLs (``v``) change with the crop, so they can be kept for a day; an
+    # unversioned one is checked again after a few minutes.
+    max_age = 86400 if v else 300
+    return FileResponse(path, media_type="image/webp",
+                        headers={"Cache-Control": f"private, max-age={max_age}"})
 
 
 @router.patch("/{contour_id}")

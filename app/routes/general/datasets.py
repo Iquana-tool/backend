@@ -71,6 +71,7 @@ from app.services.derived_metrics import (
 )
 from app.services.util import get_mask_path_from_image_path
 from app.services.permissions import ensure_permission, require, require_global
+from app.services import quantification_scope
 
 # Create a router for the export functionality
 router = APIRouter(prefix="/datasets", tags=["datasets"])
@@ -671,6 +672,7 @@ async def get_dataset_quantification_summary(
         profile_id: int | None = None,
         group_by: str | None = None,
         image_id: int | None = None,
+        selection_id: int | None = None,
         db: Session = Depends(get_session),
         user: User = Depends(get_current_user)
 ):
@@ -760,6 +762,12 @@ async def get_dataset_quantification_summary(
         grouping sees exactly what it saw before. A ``distribution`` requested alongside
         ``group_by`` gains the same extra level.
     """
+    # A data-manager selection narrows everything below to its objects.
+    try:
+        quantification_scope.select_for_request(
+            quantification_scope.objects_of_selection(db, dataset_id, selection_id))
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
     if dataset_id not in user.available_datasets:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="User does not have access to this dataset.")
 
@@ -1251,6 +1259,7 @@ async def download_dataset_quantification(
         file_format: Literal["json", "csv"] = "json",
         profile_id: int | None = None,
         image_id: int | None = None,
+        selection_id: int | None = None,
         db: Session = Depends(get_session),
         user: AuthenticatedUser = Depends(require(Permission.EXPORT_QUANTIFICATION))
 ):
@@ -1273,6 +1282,12 @@ async def download_dataset_quantification(
         dict: ``{success: False, message}`` when the dataset has no rows, otherwise a
         ``Response`` carrying the whole document as JSON or CSV.
     """
+    # A data-manager selection narrows everything below to its objects.
+    try:
+        quantification_scope.select_for_request(
+            quantification_scope.objects_of_selection(db, dataset_id, selection_id))
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
 
     _assert_image_in_dataset(db, dataset_id, image_id)
 

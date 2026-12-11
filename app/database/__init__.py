@@ -93,6 +93,7 @@ def import_models():
         masks,
         model_favorites,
         model_label_mappings,
+        object_selections,
         organizations,
         quantification_profiles,
         queue_prep_jobs,

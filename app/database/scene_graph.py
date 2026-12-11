@@ -9,15 +9,17 @@ the label tree. A bird is labelled ``Bird`` and carries ``species = Weißkopfsee
 and whatever taxonomy that value sits in stays outside the tool (an option can carry
 an external ``code`` for joining one later).
 
-**Relationships** connect two objects. Part-of is not stored here: it is the
-contour's ``parent_id``, constrained by the label tree. Everything else is a named,
-directed edge (``A points_at B``) whose names are reused across the dataset.
+**Relationships** connect objects, on one image or across images. Part-of is not stored
+here: it is the contour's ``parent_id``, constrained by the label tree. Everything else is
+a named relationship whose names are reused across the dataset: a directed edge
+(``A points_at B``, two members with roles) or an undirected group of two or more objects
+("the same colony" on five survey images, members without roles).
 
 Attribute definitions mirror the image-metadata keys on purpose
 (``dataset_metadata_keys``): the same type system, the same text + ``value_num``
 storage, and the same "options lock the vocabulary" behaviour.
 
-Values and edges cascade with their objects. Paths that change an object without
+Values and relationship memberships cascade with their objects. Paths that change an object without
 deleting it (outline edits, refinements) update the contour row in place, so they
 keep both.
 """
@@ -26,7 +28,6 @@ from datetime import datetime, timezone
 from sqlalchemy import (
     JSON,
     Boolean,
-    CheckConstraint,
     Column,
     DateTime,
     Float,
@@ -190,9 +191,27 @@ class RelationshipTypes(database):
         }
 
 
-class ObjectRelationships(database):
-    """A directed, named edge between two objects: ``subject <type> object``."""
-    __tablename__ = "object_relationships"
+#: Member roles. A directed edge has one ``subject`` and one ``object``; a group (an
+#: undirected hyperedge) has members without a role.
+ROLE_SUBJECT = "subject"
+ROLE_OBJECT = "object"
+
+
+class Relationships(database):
+    """A named relationship between objects, on one image or across images.
+
+    Two shapes share this table:
+
+    * an **edge**: two members with the roles ``subject`` and ``object``, read
+      ``subject <type> object`` ("A attached_to B"). A symmetric type stores the lower
+      contour id as the subject.
+    * a **group**: two or more members without roles, an undirected hyperedge ("these
+      five outlines are the same colony"). Its id is the shared id the export gives them.
+
+    Deleting an object removes its member rows (CASCADE). An entry left with fewer than
+    two members means nothing; reads skip it, and an undo can put the member back.
+    """
+    __tablename__ = "relationships"
 
     id: Mapped[int] = Column(Integer, primary_key=True, autoincrement=True)
     #: Denormalised from the contours, so that dataset-wide queries need no join
@@ -201,10 +220,6 @@ class ObjectRelationships(database):
                                      nullable=False, index=True)
     type_id: Mapped[int] = Column(Integer, ForeignKey("relationship_types.id", ondelete="CASCADE"),
                                   nullable=False, index=True)
-    subject_id: Mapped[int] = Column(Integer, ForeignKey("contours.id", ondelete="CASCADE"),
-                                     nullable=False, index=True)
-    object_id: Mapped[int] = Column(Integer, ForeignKey("contours.id", ondelete="CASCADE"),
-                                    nullable=False, index=True)
     source: Mapped[str] = Column(String(16), nullable=False, default=SOURCE_USER)
     status: Mapped[str] = Column(String(16), nullable=False, default=STATUS_CONFIRMED)
     model_key: Mapped[str] = Column(String(255), nullable=True)
@@ -214,8 +229,98 @@ class ObjectRelationships(database):
     created_at: Mapped[datetime] = Column(DateTime, nullable=False, default=_utcnow)
 
     type = relationship("RelationshipTypes", lazy="joined")
+    members = relationship("RelationshipMembers", lazy="selectin", cascade="all, delete-orphan",
+                           passive_deletes=True, order_by="RelationshipMembers.contour_id")
 
-    __table_args__ = (
-        UniqueConstraint("type_id", "subject_id", "object_id", name="uq_object_relationships_edge"),
-        CheckConstraint("subject_id <> object_id", name="ck_object_relationships_no_self_loop"),
+    def _with_role(self, role: str) -> int | None:
+        return next((m.contour_id for m in self.members if m.role == role), None)
+
+    @property
+    def subject_id(self) -> int | None:
+        return self._with_role(ROLE_SUBJECT)
+
+    @property
+    def object_id(self) -> int | None:
+        return self._with_role(ROLE_OBJECT)
+
+    @property
+    def member_ids(self) -> list[int]:
+        return [m.contour_id for m in self.members]
+
+    @property
+    def is_edge(self) -> bool:
+        """Two members with the two roles: a ``subject -> object`` edge."""
+        return len(self.members) == 2 and self.subject_id is not None and self.object_id is not None
+
+    @property
+    def is_group(self) -> bool:
+        return all(m.role is None for m in self.members)
+
+    @property
+    def complete(self) -> bool:
+        """Still means something: an edge with both ends, a group with two members."""
+        return self.is_edge or (self.is_group and len(self.members) >= 2)
+
+
+class RelationshipMembers(database):
+    """One object taking part in a relationship."""
+    __tablename__ = "relationship_members"
+
+    relationship_id: Mapped[int] = Column(Integer, ForeignKey("relationships.id", ondelete="CASCADE"),
+                                          primary_key=True)
+    contour_id: Mapped[int] = Column(Integer, ForeignKey("contours.id", ondelete="CASCADE"),
+                                     primary_key=True, index=True)
+    #: ``subject`` / ``object`` for an edge, None for a group member.
+    role: Mapped[str] = Column(String(16), nullable=True)
+
+
+#: The old name, from when every relationship was a two-ended edge.
+ObjectRelationships = Relationships
+
+
+# ---------------------------------------------------------------------------
+# A deleted object takes its incomplete relationships with it
+# ---------------------------------------------------------------------------
+# Deleting a contour removes its member rows (ON DELETE CASCADE). An edge then has one
+# end and a group may have one member left: neither means anything any more. Before a
+# flush that deletes contours, note the relationships they were in; after it, delete
+# those left with fewer than two members. (Contours removed by a database cascade --
+# a whole image going -- skip this; reads ignore such leftovers.)
+from sqlalchemy import bindparam as sa_bindparam, event, text  # noqa: E402
+from sqlalchemy.orm import Session  # noqa: E402
+
+_PENDING_KEY = "relationships_to_prune"
+
+
+@event.listens_for(Session, "before_flush")
+def _note_relationships_of_deleted_contours(session, flush_context, instances):
+    from app.database.contours import Contours
+    ids = {obj.id for obj in session.deleted if isinstance(obj, Contours) and obj.id is not None}
+    if not ids:
+        return
+    # Their descendants go too, by the parent_id cascade, without passing through here.
+    frontier = set(ids)
+    while frontier:
+        frontier = {cid for (cid,) in session.query(Contours.id).filter(
+            Contours.parent_id.in_(frontier))} - ids
+        ids |= frontier
+    rows = session.query(RelationshipMembers.relationship_id).filter(
+        RelationshipMembers.contour_id.in_(ids)).distinct().all()
+    if rows:
+        session.info.setdefault(_PENDING_KEY, set()).update(r for (r,) in rows)
+
+
+@event.listens_for(Session, "after_flush_postexec")
+def _prune_incomplete_relationships(session, flush_context):
+    pending = session.info.pop(_PENDING_KEY, None)
+    if not pending:
+        return
+    session.connection().execute(
+        text("DELETE FROM relationships WHERE id IN :ids AND "
+             "(SELECT COUNT(*) FROM relationship_members m WHERE m.relationship_id = relationships.id) < 2")
+        .bindparams(sa_bindparam("ids", expanding=True)),
+        {"ids": sorted(pending)},
     )
+    for rel in [obj for obj in session.identity_map.values()
+                if isinstance(obj, Relationships) and obj.id in pending]:
+        session.expire(rel)

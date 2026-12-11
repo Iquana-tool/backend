@@ -292,7 +292,7 @@ def test_an_outline_edit_keeps_children_attributes_and_relationships(db, world):
     db.expire_all()
     assert db.get(Contours, polyp_id).parent_id == fragment_id
     assert _value(db, fragment_id, species.id).value == "Acropora"
-    assert db.query(ObjectRelationships).filter_by(subject_id=fragment_id).count() == 1
+    assert [r.subject_id for r in db.query(ObjectRelationships)] == [fragment_id]
     assert db.get(Contours, fragment_id).x == [0.08, 0.32, 0.32, 0.08]
 
 
