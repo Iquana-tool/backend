@@ -48,6 +48,9 @@ BLEACHED = {"name": "Bleached share", "subject": "Coral Fragment",
             "group_by": ["treatment", "species"]}
 
 
+TREATMENT = {"treatment": "categorical"}
+
+
 def _metrics():
     return annotation_plan._catalog()
 
@@ -55,7 +58,7 @@ def _metrics():
 # -- The check -----------------------------------------------------------------------
 
 def test_the_coral_example_compiles_into_profile_metrics_and_a_density_formula():
-    checks = annotation_plan.check(_plan(AREA, DENSITY, BLEACHED), {"treatment", "date"})
+    checks = annotation_plan.check(_plan(AREA, DENSITY, BLEACHED), {"treatment": "categorical", "date": "date"})
 
     assert [c.status for c in checks] == ["available", "available", "available"]
     assert checks[0].compiled.metrics == ["area"]
@@ -73,7 +76,7 @@ def test_the_coral_example_compiles_into_profile_metrics_and_a_density_formula()
 
 
 def test_the_compiled_formula_is_a_valid_derived_metric_once_labels_have_ids():
-    [_, density] = annotation_plan.check(_plan(AREA, DENSITY), {"treatment"})
+    [_, density] = annotation_plan.check(_plan(AREA, DENSITY), TREATMENT)
     expression = annotation_plan._with_label_ids(density.compiled.derived[0].expression,
                                                  {"polyp": 7, "coral fragment": 3})
     definition = derived_metrics.DerivedMetricDefinition(
@@ -83,28 +86,53 @@ def test_the_compiled_formula_is_a_valid_derived_metric_once_labels_have_ids():
 
 
 def test_a_group_by_key_the_data_lacks_makes_it_needs_metadata():
-    [check] = annotation_plan.check(_plan({**AREA, "group_by": ["tank"]}), {"treatment"})
+    [check] = annotation_plan.check(_plan({**AREA, "group_by": ["tank"]}), TREATMENT)
     assert (check.status, check.missing_metadata) == ("needs_metadata", ["tank"])
 
 
 def test_an_attribute_of_the_subject_is_a_valid_group_by_without_metadata():
-    [check] = annotation_plan.check(_plan({**AREA, "group_by": ["species"]}), set())
+    [check] = annotation_plan.check(_plan({**AREA, "group_by": ["species"]}), {})
     assert check.status == "available"
 
 
 def test_a_count_of_a_deeper_part_uses_descendants():
     labels = [{"name": "Colony", "children": [{"name": "Branch", "children": [{"name": "Tip"}]}]}]
     [check] = annotation_plan.check(_plan(
-        {"name": "Tips", "subject": "Colony", "quantity": {"kind": "count", "label": "Tip"}}, labels=labels), set())
+        {"name": "Tips", "subject": "Colony", "quantity": {"kind": "count", "label": "Tip"}}, labels=labels), {})
     assert check.compiled.derived[0].expression["scope"] == "descendants"
 
 
 def test_derived_keys_do_not_collide_with_each_other_or_builtins():
     first = {**DENSITY, "name": "Area"}
     second = {**DENSITY, "name": "area!"}
-    checks = annotation_plan.check(_plan(first, second), {"treatment"})
+    checks = annotation_plan.check(_plan(first, second), TREATMENT)
     keys = [c.compiled.derived[0].key for c in checks]
     assert len(set(keys)) == 2 and "area" not in keys
+
+
+@pytest.mark.parametrize("name", ["Meta density", "attr: polyps per area", "Rel. density"])
+def test_a_name_that_slugs_to_a_reserved_prefix_still_gets_a_key(name):
+    [check] = annotation_plan.check(_plan({**DENSITY, "name": name}), TREATMENT)
+    [definition] = check.compiled.derived
+    assert definition.key.startswith("m_") and derived_metrics.check_key_available(definition.key, ()) == []
+
+
+@pytest.mark.parametrize("value_type", ["number", "date", "text"])
+def test_grouping_by_a_metadata_column_that_is_not_a_category_is_not_supported(value_type):
+    [check] = annotation_plan.check(_plan({**AREA, "group_by": ["tank"]}), {"tank": value_type})
+    assert check.status == "not_supported"
+    assert value_type in check.problems[0] and "tank" in check.problems[0]
+
+
+def test_grouping_by_a_number_attribute_is_not_supported():
+    labels = [{"name": "Coral Fragment", "attributes": [{"name": "depth", "value_type": "number"}]}]
+    [check] = annotation_plan.check(_plan({**AREA, "group_by": ["depth"]}, labels=labels), {})
+    assert check.status == "not_supported"
+
+
+def test_a_yes_no_metadata_column_is_a_valid_group_by():
+    [check] = annotation_plan.check(_plan({**AREA, "group_by": ["fed"]}), {"fed": "boolean"})
+    assert check.status == "available"
 
 
 # -- What the LLM must fix -------------------------------------------------------------
