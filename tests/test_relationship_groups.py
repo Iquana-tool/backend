@@ -111,6 +111,8 @@ def test_the_image_graph_lists_groups_apart_from_edges(db, world, colony):
     assert [e["type"] for e in graph["relationships"] if not e["builtin"]] == ["touches"]
     [group] = graph["groups"]
     assert group["kind"] == "group" and group["foreign_ends"] == [colony["b"].id]
+    assert group["member_images"] == {str(colony["a"].id): world["image"].id,
+                                      str(colony["b"].id): colony["second"]["image"].id}
 
 
 def test_group_routes_with_undo(db, world, colony, monkeypatch):
@@ -155,3 +157,16 @@ def test_group_routes_with_undo(db, world, colony, monkeypatch):
     history_db.undo(world["mask"].id, ANN, db)     # the removal is filed under the group's first member
     db.expire_all()
     assert sorted(db.get(ObjectRelationships, group_id).member_ids) == sorted(ids)
+
+
+def test_linking_from_an_object_grows_its_group(db, world, colony):
+    first, _ = _group(db, world, [colony["a"].id, colony["b"].id], name="same_as")
+    grown, changes = graph_db.add_group(db, world["dataset"].id, [colony["a"].id, colony["c"].id],
+                                        type_name="same_as", extend=True)
+    db.commit()
+    assert grown.id == first.id and len(changes) == 2
+    assert sorted(grown.member_ids) == sorted([colony["a"].id, colony["b"].id, colony["c"].id])
+    # Without extend, the same request is a group of its own.
+    pair, _ = graph_db.add_group(db, world["dataset"].id, [colony["a"].id, colony["lone"].id],
+                                 type_name="same_as")
+    assert pair.id != first.id

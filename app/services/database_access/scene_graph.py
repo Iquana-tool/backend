@@ -745,8 +745,14 @@ def add_group(
         username: str | None = None,
         source: str = SOURCE_USER,
         status: str = STATUS_CONFIRMED,
+        extend: bool = False,
 ) -> tuple[ObjectRelationships, list[dict]]:
     """Put two or more objects into one undirected group ("the same colony").
+
+    With ``extend`` the first object is the one a link starts from: when it is already
+    in exactly one group of this type, the others join that group instead of forming a
+    new one ("same as" grows one group rather than a chain of pairs). The undo history
+    then gets the group's old state as deleted and its new one as created.
 
     The objects may lie on any images of the dataset. A group of the same type with
     exactly these members is reused rather than doubled.
@@ -759,6 +765,18 @@ def add_group(
         raise InvalidSceneGraphError("A group needs at least two objects.")
     rel_type = _type_for(db, dataset_id, type_id, type_name, username)
     contours_in_dataset(db, dataset_id, ids)
+    if extend:
+        mine = [rel for rel in relationships_of_contours(db, [ids[0]])
+                if rel.type_id == rel_type.id and rel.is_group]
+        if len(mine) == 1:
+            group = mine[0]
+            before = edge_state(group)
+            new = [cid for cid in ids if cid not in group.member_ids]
+            if not new:
+                return group, []
+            _set_members(group, [(m.contour_id, None) for m in group.members] + [(cid, None) for cid in new])
+            db.flush()
+            return group, [before, edge_state(group)]
     wanted = sorted(ids)
     member = aliased(RelationshipMembers)
     candidates = (db.query(ObjectRelationships)
@@ -1107,11 +1125,19 @@ def image_scene_graph(db: Session, image_id: int) -> dict:
               "builtin": True}
              for contour, _ in contours if contour.parent_id is not None]
     groups = []
-    for edge in relationships_of_contours(db, ids):
+    touching = relationships_of_contours(db, ids)
+    for edge in touching:
         entry = edge_to_dict(edge)
         entry["builtin"] = False
         entry["foreign_ends"] = [end for end in edge.member_ids if end not in on_image]
         (edges if edge.is_edge else groups).append(entry)
+    # Where each member of a group lives, so a member on another image can be opened.
+    foreign = {end for group in groups for end in group["foreign_ends"]}
+    image_of = dict(db.query(Contours.id, Masks.image_id).join(Masks, Masks.id == Contours.mask_id)
+                    .filter(Contours.id.in_(foreign)).all()) if foreign else {}
+    for group in groups:
+        group["member_images"] = {str(m["contour_id"]): image_of.get(m["contour_id"], image_id)
+                                  for m in group["members"]}
 
     return {
         "scene": {"image_id": image.id, "dataset_id": image.dataset_id,

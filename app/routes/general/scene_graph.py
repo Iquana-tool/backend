@@ -431,6 +431,8 @@ async def delete_relationships(
 
 class GroupCreate(BaseModel):
     contour_ids: list[int] = Field(..., min_length=2, max_length=1000)
+    extend: bool = Field(False, description="The first object starts a link: join the group of this "
+                                            "type it is already in, if exactly one.")
     type_id: int | None = None
     type_name: str | None = None
 
@@ -452,12 +454,16 @@ async def add_group(
     of a relationship type ("same_colony"). A group with exactly these members is reused.
     Its id is what the members share in the export (``<type>_group``)."""
     with _graph_errors(db):
-        group, created = graph_db.add_group(db, dataset_id, body.contour_ids, type_id=body.type_id,
-                                            type_name=body.type_name, username=user.username)
+        group, changes = graph_db.add_group(db, dataset_id, body.contour_ids, type_id=body.type_id,
+                                            type_name=body.type_name, username=user.username,
+                                            extend=body.extend)
         result = graph_db.edge_to_dict(group)
     db.commit()
-    history_db.record_relationship_changes(db, user.username, created=created, deleted=[])
-    return {"success": True, "group": result, "created": bool(created)}
+    # A grown group is recorded as replaced (old state deleted, new created), so undo
+    # brings its old membership back.
+    created, deleted = (changes[-1:], changes[:1]) if len(changes) == 2 else (changes, [])
+    history_db.record_relationship_changes(db, user.username, created=created, deleted=deleted)
+    return {"success": True, "group": result, "created": bool(changes)}
 
 
 @router.post("/dataset/{dataset_id}/relationships/remove")
