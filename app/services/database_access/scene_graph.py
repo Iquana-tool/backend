@@ -746,6 +746,7 @@ def add_group(
         source: str = SOURCE_USER,
         status: str = STATUS_CONFIRMED,
         extend: bool = False,
+        may_change_others: bool = True,
 ) -> tuple[ObjectRelationships, list[dict]]:
     """Put two or more objects into one undirected group ("the same colony").
 
@@ -756,6 +757,9 @@ def add_group(
 
     The objects may lie on any images of the dataset. A group of the same type with
     exactly these members is reused rather than doubled.
+
+    Growing a group changes it, so without ``may_change_others`` a group someone else
+    made is not grown: :class:`PermissionError`, before anything changes.
 
     Returns ``(group, created_states)`` for the undo history.
     """
@@ -774,6 +778,8 @@ def add_group(
             new = [cid for cid in ids if cid not in group.member_ids]
             if not new:
                 return group, []
+            if not may_change_others and group.author_username not in (None, username):
+                raise PermissionError("This group was made by someone else.")
             _set_members(group, [(m.contour_id, None) for m in group.members] + [(cid, None) for cid in new])
             db.flush()
             return group, [before, edge_state(group)]

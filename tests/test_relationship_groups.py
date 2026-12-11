@@ -170,3 +170,33 @@ def test_linking_from_an_object_grows_its_group(db, world, colony):
     pair, _ = graph_db.add_group(db, world["dataset"].id, [colony["a"].id, colony["lone"].id],
                                  type_name="same_as")
     assert pair.id != first.id
+
+
+def test_a_group_change_across_images_is_one_undo_step(db, world, colony):
+    """Taking out the first member moves the group's anchor to another image. Its old and
+    new state stay one step on the first image, so no undo can delete the group."""
+    group, _ = _group(db, world, [colony["a"].id, colony["b"].id, colony["c"].id])
+    deleted, changed = graph_db.remove_from_relationships(db, world["dataset"].id, [colony["a"].id])
+    after = [graph_db.edge_state(db.get(ObjectRelationships, state["id"])) for state in changed]
+    db.commit()
+    history_db.record_relationship_changes(db, ANN, created=after, deleted=[*deleted, *changed])
+
+    second_mask = colony["second"]["mask"].id
+    assert history_db.get_status(second_mask, ANN, db)["can_undo"] is False
+    history_db.undo(world["mask"].id, ANN, db)
+    db.expire_all()
+    assert sorted(db.get(ObjectRelationships, group.id).member_ids) == \
+        sorted([colony["a"].id, colony["b"].id, colony["c"].id])
+
+
+def test_growing_someone_elses_group_needs_the_right_to_edit_it(db, world, colony):
+    group, _ = _group(db, world, [colony["a"].id, colony["b"].id], name="same_as")
+    with pytest.raises(PermissionError):
+        graph_db.add_group(db, world["dataset"].id, [colony["a"].id, colony["c"].id], type_name="same_as",
+                           username="someone_else", extend=True, may_change_others=False)
+    db.rollback()
+    assert sorted(db.get(ObjectRelationships, group.id).member_ids) == sorted([colony["a"].id, colony["b"].id])
+    # Its author may grow it.
+    grown, _ = graph_db.add_group(db, world["dataset"].id, [colony["a"].id, colony["c"].id], type_name="same_as",
+                                  username=ANN, extend=True, may_change_others=False)
+    assert grown.id == group.id and len(grown.member_ids) == 3

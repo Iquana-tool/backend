@@ -731,7 +731,9 @@ def _derived_metric_values(
 
     The objects are exactly the summary's and the export's (same scope, same filters), so
     a rollup only counts what the page counts: with unreviewed objects excluded, a choroid's
-    vascularity is computed from its reviewed vessels. Inputs are converted to the display
+    vascularity is computed from its reviewed vessels. A selection (``quantification_scope``)
+    is the exception: it is not a filter on what counts, so values are computed over the
+    whole scope and only the selected objects are returned. Inputs are converted to the display
     unit first, by the same factors the direct metrics use, so derived values come out in
     the unit their inputs are reported in.
 
@@ -744,6 +746,27 @@ def _derived_metric_values(
     everything, order, _ = derived_db.resolve_for_dataset(db, dataset_id, candidate, candidate_id)
     if not order:
         return everything, order, None, {}
+    selected = quantification_scope.selected()
+    with quantification_scope.suspended():
+        everything, order, objects, values = _evaluate_derived_metrics(
+            db, dataset_id, exclude_not_fully_annotated, exclude_unreviewed, scale_display,
+            image_id, everything, order)
+    if selected is not None:
+        objects = objects[objects.index.isin(selected)]
+    return everything, order, objects, values
+
+
+def _evaluate_derived_metrics(
+        db: Session,
+        dataset_id: int,
+        exclude_not_fully_annotated: bool,
+        exclude_unreviewed: bool,
+        scale_display: dict[str, Any],
+        image_id: int | None,
+        everything: list[ResolvedDerivedMetric],
+        order: list[ResolvedDerivedMetric],
+):
+    """The body of :func:`_derived_metric_values`, over every object in scope."""
 
     def scoped(query):
         return _scope_contour_query(query, dataset_id, exclude_not_fully_annotated,

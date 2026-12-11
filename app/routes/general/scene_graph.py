@@ -453,10 +453,17 @@ async def add_group(
     """Put two or more objects, on any images of the dataset, into one undirected group
     of a relationship type ("same_colony"). A group with exactly these members is reused.
     Its id is what the members share in the export (``<type>_group``)."""
+    # Growing someone else's group edits it, which needs ``annotation.edit_any`` as
+    # removing from it does; making a new group only needs ``annotation.create``.
+    may_change_others = user.has_permission(dataset_id, Permission.ANNOTATION_EDIT_ANY)
     with _graph_errors(db):
-        group, changes = graph_db.add_group(db, dataset_id, body.contour_ids, type_id=body.type_id,
-                                            type_name=body.type_name, username=user.username,
-                                            extend=body.extend)
+        try:
+            group, changes = graph_db.add_group(db, dataset_id, body.contour_ids, type_id=body.type_id,
+                                                type_name=body.type_name, username=user.username,
+                                                extend=body.extend, may_change_others=may_change_others)
+        except PermissionError as exc:
+            db.rollback()
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
         result = graph_db.edge_to_dict(group)
     db.commit()
     # A grown group is recorded as replaced (old state deleted, new created), so undo

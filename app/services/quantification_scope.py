@@ -8,7 +8,10 @@ distribution and export function, the selection is set for the duration of one r
 with :func:`only_objects`, and :func:`restrict` applies it where ``image_id`` is applied.
 
 The hierarchy lookup is deliberately not restricted: a rollup over children still finds
-a selected child's parent, as the image scope also leaves it whole.
+a selected child's parent, as the image scope also leaves it whole. Nor are the inputs of
+derived metrics (see :func:`suspended`): a selected fragment's polyp density counts all its
+polyps, selected or not; the selection decides which objects are reported, not what
+their values are.
 """
 from __future__ import annotations
 
@@ -42,6 +45,22 @@ def restrict(query):
 
 def active() -> bool:
     return _selected.get() is not None
+
+
+def selected() -> frozenset[int] | None:
+    """The selected object ids, or None when the whole scope is quantified."""
+    return _selected.get()
+
+
+@contextmanager
+def suspended():
+    """Lift the selection while the block runs, e.g. to compute values that depend on
+    objects outside it; report only the selected ones afterwards (see :func:`selected`)."""
+    token = _selected.set(None)
+    try:
+        yield
+    finally:
+        _selected.reset(token)
 
 
 def select_for_request(contour_ids: Iterable[int] | None) -> None:

@@ -429,17 +429,28 @@ def record_attribute_changes(db: Session, username: str, changes: list[dict],
 def record_relationship_changes(db: Session, username: str, created: list[dict],
                                 deleted: list[dict], group_id: str | None = None) -> None:
     """Record relationships created and deleted. Each is filed under the image of its
-    subject (an edge) or of its first member (a group)."""
+    subject (an edge) or of its first member (a group).
+
+    A changed group comes as its old state (deleted) and its new one (created), with the
+    same id. Both are filed together, under the image of the old state, even when the new
+    first member lies on another image: undo removes the new state and restores the old
+    one in one go. Split over two images, undoing on one would delete the group and the
+    other could no longer restore it.
+    """
     def anchor(state: dict) -> int:
         return state.get("subject_id") or graph_db._state_members(state)[0]["contour_id"]
 
     subject_ids = {anchor(state) for state in [*created, *deleted]}
     mask_of = dict(db.query(Contours.id, Contours.mask_id)
                    .filter(Contours.id.in_(subject_ids)).all()) if subject_ids else {}
+    mask_of_relationship: dict[int, int] = {}
+    for state in [*deleted, *created]:  # the old state first
+        if mask_of_relationship.get(state["id"]) is None:
+            mask_of_relationship[state["id"]] = mask_of.get(anchor(state))
     by_mask: dict[int, dict] = {}
     for key, states in (("created", created), ("deleted", deleted)):
         for state in states:
-            mask_id = mask_of.get(anchor(state))
+            mask_id = mask_of_relationship.get(state["id"])
             if mask_id is None:
                 continue
             by_mask.setdefault(mask_id, {"created": [], "deleted": []})[key].append(state)

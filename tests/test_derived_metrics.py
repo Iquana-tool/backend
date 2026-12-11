@@ -447,3 +447,20 @@ def test_viewers_cannot_change_definitions(ctx):
     base = f"/datasets/{ctx['ds']}/quantification/derived-metrics"
     assert client.post(base, json=_cvi(ctx["choroid"], ctx["vessel"]).model_dump()).status_code == 403
     assert client.get(base).status_code == 200
+
+
+def test_a_selection_reports_its_objects_but_rollups_count_everything(ctx):
+    """Selecting only the coral keeps its four polyps in its density: a selection says
+    which objects are reported, not what is counted into their values."""
+    from app.services import quantification_scope
+
+    derived_db.create(ctx["db"], ctx["ds"], _density(ctx["coral"], ctx["polyp"]), "curator")
+    derived_db.create(ctx["db"], ctx["ds"], _cvi(ctx["choroid"], ctx["vessel"]), "curator")
+    with quantification_scope.only_objects([ctx["coral_a"]]):
+        metrics = _summary(ctx)["metrics"]
+        df = asyncio.run(datasets_db.get_dataset_as_df(
+            ctx["ds"], True, True, ctx["db"], metric_scoping={"area": None}))
+    assert _stats(metrics, ctx["coral"], "polyp_density")["mean"] == pytest.approx(4 / 200)
+    assert "cvi" not in metrics.get(str(ctx["choroid"]), {})
+    assert list(df["contour_id"]) == [ctx["coral_a"]]
+    assert df["polyp_density"].iloc[0] == pytest.approx(4 / 200)
