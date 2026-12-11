@@ -228,6 +228,23 @@ def test_an_annotator_cannot_use_the_assistant(ctx):
     assert ctx.http("bob").get(f"/datasets/{ctx.id}/assistant").status_code == 403
 
 
+def test_a_curator_denied_the_images_cannot_use_the_assistant(ctx):
+    """The chat sends file names and metadata to the LLM: label rights alone are not enough."""
+    session = ctx.Session()
+    session.add(Users(username="cid", hashed_password="x"))
+    session.add(DatasetMembers(dataset_id=ctx.id, username="cid", role="curator", extra_permissions=[],
+                               denied_permissions=["image.read"], granted_by="ann"))
+    session.commit()
+    session.close()
+
+    http = ctx.http("cid")
+    assert http.get(f"/datasets/{ctx.id}/assistant").status_code == 403
+    assert http.post(f"/datasets/{ctx.id}/assistant/messages",
+                     json={"content": "hi", "share_images": False}).status_code == 403
+    assert http.post(f"/datasets/{ctx.id}/assistant/apply", json={"sections": ["description"]}).status_code == 403
+    assert ctx.sent == []
+
+
 def test_model_proposals_prefer_a_model_that_knows_the_label():
     options = [SimpleNamespace(registry_key="k", name="K", classes=[SimpleNamespace(name="Cell")],
                                input_contract=SimpleNamespace(conditioning=SimpleNamespace(kind="none")))]
