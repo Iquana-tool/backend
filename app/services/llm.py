@@ -208,6 +208,17 @@ def _cost(model: str, input_tokens: int | None, output_tokens: int | None) -> fl
     return prompt_cost + completion_cost
 
 
+REFUSED_MESSAGE = ("The LLM provider refused this request: its safety filter flagged it. "
+                   "This is sometimes a false alarm; rephrase the message and send it again.")
+
+
+def _refused_by_provider(error: Exception) -> bool:
+    """A provider's content filter refused the request (not an outage, not a bad key)."""
+    message = str(error).lower()
+    return type(error).__name__ == "ContentPolicyViolationError" or any(
+        phrase in message for phrase in ("safety system", "content policy", "content_policy", "content_filter"))
+
+
 def _redact(text: str, secret: str) -> str:
     """`text` without the API key. Some providers echo a rejected key in their error."""
     return text.replace(secret, "***") if secret else text
@@ -299,6 +310,9 @@ def structured(config: LlmConfig, db: Session, *, username: str | None, feature:
     credentials_service.mark_used(config, db)
 
     if error is not None:
+        if _refused_by_provider(error):
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                                detail=REFUSED_MESSAGE) from error
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY,
                             detail=f"LLM request failed: {_redact(str(error), config.api_key)}") from error
     return answer

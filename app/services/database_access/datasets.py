@@ -49,6 +49,19 @@ from config import DATASETS_DIR
 logger = getLogger(__name__)
 
 
+def _same_folder(path: str) -> str:
+    """A folder path in the form two paths to the same folder share (case too, on Windows)."""
+    return os.path.normcase(os.path.abspath(path))
+
+
+def _folders_in_use(db: Session, except_dataset_id: int | None = None) -> set[str]:
+    """The folders the database assigns to datasets, optionally leaving one dataset out."""
+    query = db.query(Datasets.folder_path)
+    if except_dataset_id is not None:
+        query = query.filter(Datasets.id != except_dataset_id)
+    return {_same_folder(path) for (path,) in query.all() if path}
+
+
 async def create_new_dataset(
         name: str,
         description: str,
@@ -63,8 +76,18 @@ async def create_new_dataset(
                 "message": f"Dataset with name '{name.strip()}' already exists.",
                 "error": "Duplicate dataset name"}
 
+    # A folder left behind by a deleted dataset of the same name (a file was locked when it
+    # was removed) must not be reused: its files would make every upload collide and be
+    # renamed, so metadata naming the original files would match nothing. Nor may a folder
+    # another dataset owns, even an empty one: deleting either dataset would wipe both.
+    # (A renamed dataset keeps its folder, and "A (2)" can be a name as well as a fallback.)
+    in_use = _folders_in_use(db)
     dataset_path = os.path.join(DATASETS_DIR, name.strip())
-    # Use exist_ok=True to avoid FileExistsError if directory already exists
+    suffix = 2
+    while (_same_folder(dataset_path) in in_use
+           or (os.path.isdir(dataset_path) and os.listdir(dataset_path))):
+        dataset_path = os.path.join(DATASETS_DIR, f"{name.strip()} ({suffix})")
+        suffix += 1
     os.makedirs(dataset_path, exist_ok=True)
 
     new_dataset = Datasets(
@@ -178,11 +201,23 @@ async def delete_dataset(
     if not dataset:
         return {"success": False, "message": "Dataset not found."}
     dataset_folder = str(dataset.folder_path)
+    shared = _same_folder(dataset_folder) in _folders_in_use(db, except_dataset_id=dataset_id)
     # Delete the dataset
     db.delete(dataset)
     db.commit()
-    # Delete disk directory, removes all image files.
-    shutil.rmtree(dataset_folder, ignore_errors=True)
+    if shared:
+        # Created before folders were checked against the database: the files are the
+        # other dataset's too, so they stay.
+        logger.warning("Dataset %s shared its folder %s with another dataset; the folder is kept.",
+                       dataset_id, dataset_folder)
+        return
+    # Delete disk directory, removes all image files. A file another process holds open
+    # (Windows refuses to delete it) is logged, not silently left behind.
+    left_behind: list[str] = []
+    shutil.rmtree(dataset_folder, onexc=lambda _func, path, _exc: left_behind.append(path))
+    if left_behind:
+        logger.warning("Deleting dataset %s left %d file(s) in %s, e.g. %s", dataset_id, len(left_behind),
+                       dataset_folder, left_behind[:3])
 
 
 async def get_image_and_mask_ids_of_dataset(

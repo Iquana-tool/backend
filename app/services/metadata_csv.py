@@ -18,6 +18,7 @@ from __future__ import annotations
 import csv
 import re
 import io
+import os
 from logging import getLogger
 
 from sqlalchemy.orm import Session
@@ -171,6 +172,17 @@ def import_csv(
         # Case-insensitive on the filename: Windows and macOS both hand back
         # names whose case does not survive a round trip through a spreadsheet.
         index = {image.file_name.lower(): image for image in images}
+        # An upload whose name was taken is stored as "<stem>_<n><ext>"; a CSV names the
+        # original file. Accept the original name too, when exactly one image has it.
+        original: dict[str, list] = {}
+        for image in images:
+            stem, ext = os.path.splitext(image.file_name)
+            match = re.fullmatch(r"(.+)_\d+", stem)
+            if match:
+                original.setdefault(f"{match.group(1)}{ext}".lower(), []).append(image)
+        for name, candidates in original.items():
+            if name not in index and len(candidates) == 1:
+                index[name] = candidates[0]
 
     matched: dict[int, dict[str, str]] = {}
     unmatched: list[str] = []
